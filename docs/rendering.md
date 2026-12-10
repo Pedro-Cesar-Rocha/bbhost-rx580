@@ -244,13 +244,18 @@ the refusals by reason. With `BBHOST_GPU_PROFILE=1` these draws' pipelines
 carry `~particles` in their names, and a `gpu profile particles` line lists
 each of them with the arguments' pass (`particle-args`).
 
-`BBHOST_GX_PARTICLES=gs` is a debug switch for comparisons: the particles are
-drawn with the geometry shader's lift as a geometry stage and the export
-shader's as the vertex stage, as earlier versions drew them. On GCN under
-AMD's own driver (the proprietary one or AMDVLK: a GPU whose only subgroup
-size is 64, such as an RX 580) that path drew the Hunter's Dream's particles
-as long streaks across the screen, so those versions left the particles out
-there; the vertex stage draws them on every device.
+On GCN under AMD's own driver (the proprietary one or AMDVLK: a GPU whose
+only subgroup size is 64, such as an RX 580) the particles are drawn instead
+with the geometry shader's lift as a geometry stage and the export shader's
+as the vertex stage, as earlier versions drew them everywhere. On an RX 580
+(driver 26.5.2) the vertex stage drew the standard particles as streaks over
+the whole screen in Iosefka's Clinic, with or without the emit gate and the
+arguments' pass, and the geometry stage drew them as the game does: at
+2560x1440 that is 52.7 against 59.1 fps uncapped, the streaks alone 2.3 ms of
+GPU a flip. Earlier versions saw the geometry stage draw the Hunter's Dream's
+particles as streaks on such a GPU; `BBHOST_GX_PARTICLES=vs` draws them as
+one vertex stage there, and `BBHOST_GX_PARTICLES=gs` with the geometry stage
+on any device, for comparisons.
 
 A compute shader is lifted against its dispatch's translation and binds
 exactly what that binds - the parameter block with the page table, the images

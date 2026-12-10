@@ -10,6 +10,18 @@ import statistics
 import sys
 
 
+def perfmon_number(v):
+    """A perfmon.ps1 value: the invariant culture's ("1066.5"), or one a run
+    wrote under the locale's numbers before it used that - "1,066.5" (en-US)
+    or "1.066,5" and "41,2" (pt-BR, German). Its fractions have one digit at
+    most, so a separator with one digit after it, last, is the decimal point
+    and any other groups thousands."""
+    m = re.fullmatch(r'(-?[0-9.,]*?)[.,]([0-9])', v)
+    if m:
+        return float(m.group(1).replace(',', '').replace('.', '') + '.' + m.group(2))
+    return float(v.replace(',', ''))
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     after = 20.0
@@ -37,8 +49,7 @@ def main():
         except (KeyError, ValueError):
             continue
         if t >= start:
-            # Counters can come with the locale's thousands separator ("1,066.5").
-            rows.append({k: float(v.replace(',', '')) for k, v in kv.items()})
+            rows.append({k: perfmon_number(v) for k, v in kv.items()})
     # Frame statistics lines after the world: one a second.
     fps = []
     busy = []  # ms a second our command buffers kept the GPU busy (host/gpu_busy.cpp)

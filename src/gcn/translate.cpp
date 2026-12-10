@@ -73,9 +73,9 @@ std::string translation_switches() {
         return std::string(name) + "=" + (e ? e : "") + ";";
     };
     std::string s = std::string("offsets=") + (runtime_sample_offsets() ? "1" : "0") + ";half_rtz=" + (native_half_rtz() ? "1" : "0") +
-                    ";export_rtz=" + (export_rtz_on() ? "1" : "0") + ";legacy_mul=" + (legacy_mul_plain() ? "plain" : legacy_mul_min_form() ? "min" : "select") + ";";
+                    ";export_rtz=" + (export_rtz_on() ? "1" : "0") + ";export_device_rtz=" + (device_export_rtz() ? "1" : "0") + ";legacy_mul=" +(legacy_mul_plain() ? "plain" : legacy_mul_min_form() ? "min" : "select") + ";";
     for (const char* name : {"BBHOST_DST_SEL_BRANCH", "BBHOST_LOOP_BLOCKS", "BBHOST_LOOP_REACH", "BBHOST_SPILL_CELLS", "BBHOST_COPY_DEFS", "BBHOST_CB_RANGED", "BBHOST_BOUND_STORES",
-                             "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_GS_DEBUG"}) {
+                             "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_LIFT_BRANCH_NEST", "BBHOST_GS_DEBUG"}) {
         s += env(name);
     }
     return s;
@@ -3796,6 +3796,8 @@ struct Translator {
     }
     void exp(const Inst& in) {
         std::vector<Id> comps(4, cf(0.0f));
+        // A colour target the device's export rounds toward zero itself (gcn/half.h device_export_rtz).
+        const bool device_rtz = opt.stage == Stage::Pixel && in.tgt < 8 && device_export_rtz();
         if (in.compr) {
             for (int pair = 0; pair < 2; ++pair) {
                 if (!((in.dmask >> (pair * 2)) & 3)) continue;
@@ -3803,7 +3805,18 @@ struct Translator {
                     // Packed under a varying EXEC: rounded where it was written, the old word decoded elsewhere.
                     const Id packed = ld(vgpr_var(in.vsrc[pair]));
                     Id r0, r1, d0, d1;
-                    if (native_rtz) {
+                    if (device_rtz) {
+                        r0 = pk->second.lo;
+                        r1 = pk->second.hi;
+                        if (native_rtz) {
+                            const Id d = m.emit(spv::OpFConvert, t_v2f, {m.emit(spv::OpBitcast, t_v2h, {packed})});
+                            d0 = extract(t_f32, d, 0);
+                            d1 = extract(t_f32, d, 1);
+                        } else {
+                            d0 = emit_unpack_half16(m, half_types(), iand(packed, cu(0xffff)));
+                            d1 = emit_unpack_half16(m, half_types(), shr(packed, cu(16)));
+                        }
+                    } else if (native_rtz) {
                         const Id r = native_rtz_pair(m.emit(spv::OpCompositeConstruct, t_v2f, {pk->second.lo, pk->second.hi}));
                         r0 = extract(t_f32, r, 0);
                         r1 = extract(t_f32, r, 1);
@@ -3821,7 +3834,10 @@ struct Translator {
                     continue;
                 }
                 if (const auto pk = packed_pairs.find(in.vsrc[pair]); pk != packed_pairs.end() && pk->second.block == m.blocks()) {
-                    if (native_rtz) {
+                    if (device_rtz) {
+                        comps[pair * 2] = pk->second.lo;
+                        comps[pair * 2 + 1] = pk->second.hi;
+                    } else if (native_rtz) {
                         const Id r = native_rtz_pair(m.emit(spv::OpCompositeConstruct, t_v2f, {pk->second.lo, pk->second.hi}));
                         comps[pair * 2] = extract(t_f32, r, 0);
                         comps[pair * 2 + 1] = extract(t_f32, r, 1);

@@ -44,6 +44,16 @@ bool export_rtz_on();
 // operations - exactly GCN's round toward zero, denormals included.
 void set_native_half_rtz(bool on);
 bool native_half_rtz();  // and export_rtz_on()
+// A colour export rounded toward zero by the device's own export (set by the
+// host, off until it is): AMD's drivers convert a pixel shader's f32 colour to
+// f16 for a target of 16 bits or less with v_cvt_pkrtz_f16_f32 in the export
+// itself - GCN's conversion - so a compressed colour export of a pair the
+// program packed exports the two floats as they are, and the target's format
+// gets the same halves: no emit_rtz_half (~7 operations and a live register a
+// component), no native conversions. Colour targets only (0-7); the pack
+// itself, other packs and the words decoded stay as they were.
+void set_device_export_rtz(bool on);
+bool device_export_rtz();  // and export_rtz_on()
 // Whether a program may run under RoundingModeRTZ 16: its only conversion to
 // f16 is v_cvt_pkrtz_f16_f32 (no v_cvt_f16_f32, which rounds to nearest, and
 // no 16-bit float buffer stores).

@@ -48,6 +48,11 @@ for ($s = 0; $s -lt $Seconds; $s++) {
   }
   $prev[$id] = @($cpuMs, $now)
   $age = [math]::Round(($now - $p.StartTime).TotalSeconds, 1)
-  $line = "t={0} pid={1} 3d={2:N1} compute={3:N1} copy={4:N1} dedicated={5} shared={6} ws={7} cpu={8:N1}" -f $age, $id, $e3d, $ecomp, $ecopy, [math]::Round($ded/1MB), [math]::Round($sh/1MB), [math]::Round($p.WorkingSet64/1MB), $cpu
+  # The invariant culture's numbers ("1066.5"): -f follows the locale's, and a
+  # pt-BR or German Windows wrote "41,2" and "1.066,5", which the summary
+  # (tools/perf_pass_summary.py) read as 412 and 1.0665.
+  $line = [string]::Format([Globalization.CultureInfo]::InvariantCulture,
+    "t={0} pid={1} 3d={2:F1} compute={3:F1} copy={4:F1} dedicated={5} shared={6} ws={7} cpu={8:F1}",
+    $age, $id, $e3d, $ecomp, $ecopy, [math]::Round($ded/1MB), [math]::Round($sh/1MB), [math]::Round($p.WorkingSet64/1MB), $cpu)
   if ($Out) { Add-Content -Path $Out -Value $line } else { Write-Output $line }
 }

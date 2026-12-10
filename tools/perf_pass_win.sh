@@ -15,7 +15,11 @@
 # (1, the default: BBHOST_UNCAP=1 BBHOST_BENCH_UNCAPPED=1 - no frame target and
 # flips complete at once, the machine's true frame rate standing still; 0: the
 # 60 cap); PERF_TOML_EXTRA, a file appended to the run's bbhost.toml ([patches]
-# switches, ...); PERF_ETW=<seconds>: a WPR CPU trace that long, from PERF_ETW_AT
+# switches, ...); PERF_WIDTH and PERF_HEIGHT (1920, 1080), the window's size -
+# headless, the size the game draws at; PERF_OPTIONS, an options file the run
+# takes a copy of (Resolution, Upscaling, the effects: a run at the player's
+# settings; the file itself is never written); PERF_ETW=<seconds>: a WPR CPU
+# trace that long, from PERF_ETW_AT
 # (70) seconds into the run (tools/etw: one UAC prompt), reported into
 # build/perf/NAME.etw.txt by thread, module and function.
 # PERF_GAMEPAD (1): a controller drives the game too (0: BBHOST_NO_GAMEPAD, for
@@ -75,8 +79,8 @@ require_account = true
 [player]
 ime = "auto"
 [video]
-width = 1920
-height = 1080
+width = ${PERF_WIDTH:-1920}
+height = ${PERF_HEIGHT:-1080}
 fps_cap = 60
 $wm
 [startup]
@@ -93,6 +97,15 @@ seen = "debug_menu@1.0.0"
 config_version = 3
 TOML
 [ -n "${PERF_TOML_EXTRA:-}" ] && cat "$PERF_TOML_EXTRA" >> "$out/cfg/bbhost.toml"
+# PERF_OPTIONS: a copy the run may write to, named by BBHOST_OPTIONS_PATH (a
+# --config's own file would be bbhost-options-bbhost.toml); it wins over
+# PERF_PLAY's, being later in the run's environment.
+run_opts=()
+if [ -n "${PERF_OPTIONS:-}" ]; then
+    [ -f "$PERF_OPTIONS" ] || { echo "no options file at $PERF_OPTIONS (PERF_OPTIONS)"; exit 1; }
+    cp "$PERF_OPTIONS" "$out/cfg/run-options.toml"
+    run_opts=(BBHOST_OPTIONS_PATH="$root/$out/cfg/run-options.toml")
+fi
 rm -f "$out/data/bbhost/gpu-device-lost.txt" "$out/$NAME.perfmon"
 # Title: Cross through the "press any button", Continue and any notice.
 taps=${PERF_TAPS-"20:cross,25:cross,30:cross,35:cross,40:cross,45:cross,50:cross"}
@@ -113,7 +126,9 @@ if [ "${PERF_MENUTAP:-0}" = 1 ] || [ -n "${PERF_DUMP_AT:-}" ]; then
                 echo "menutap confirm 1500" > "$out/req/tap-$t.tmp" && mv "$out/req/tap-$t.tmp" "$out/req/tap-$(printf %04d $t).req"
             fi
             case "$dumps" in *",$t,"*)
-                echo "dump $root/$out/$NAME-$t.ppm" > "$out/req/dump-$t.tmp" && mv "$out/req/dump-$t.tmp" "$out/req/dump-$(printf %04d $t).req" ;;
+                # Relative to the run's folder (the repository's): a request's
+                # path ends at its first space, and the checkout's may hold one.
+                echo "dump $out/$NAME-$t.ppm" > "$out/req/dump-$t.tmp" && mv "$out/req/dump-$t.tmp" "$out/req/dump-$(printf %04d $t).req" ;;
             esac
         done
     ) &
@@ -139,7 +154,7 @@ uncap=()
 [ "${PERF_UNCAPPED:-1}" = 1 ] && uncap=(BBHOST_UNCAP=1 BBHOST_BENCH_UNCAPPED=1)
 env BBHOST_CONFIG_DIR="$root/$out/cfg" BBHOST_SETUP_WINDOW=0 BBHOST_NO_GAMEPAD=$nogamepad BBHOST_SKIP_INTRO=1 \
     BBHOST_HEADLESS=${PERF_HEADLESS:-1} BBHOST_FRAME_STATS=1 $([ "${PERF_PLAY:-0}" = 1 ] || echo BBHOST_GAME_FPS=60) \
-    BBHOST_EXIT_SECONDS=$secs BBHOST_AUTOPRESS="$taps" "${uncap[@]}" "${play[@]}" "${reqs[@]}" "$@" \
+    BBHOST_EXIT_SECONDS=$secs BBHOST_AUTOPRESS="$taps" "${uncap[@]}" "${play[@]}" "${run_opts[@]}" "${reqs[@]}" "$@" \
     timeout $((secs + 120)) "$exe" --config "$root/$out/cfg/bbhost.toml" > "$out/$NAME.log" 2>&1
 echo "exit $?" >> "$out/$NAME.log"
 [ -n "${reqloop:-}" ] && kill "$reqloop" 2>/dev/null

@@ -119,12 +119,18 @@ const int g_elide_mutant = [] {
     return e && e[0] >= '1' && e[0] <= '4' ? e[0] - '0' : 0;
 }();
 // BBHOST_RT_DCC (on unless 0): colour targets made with their view formats listed (rt_image).
-bool rt_dcc_listed() {
-    static const bool listed = [] {
+int rt_dcc_mode();
+bool rt_dcc_listed() { return rt_dcc_mode() != 0; }
+// BBHOST_RT_DCC: 0 mutable with no list, 1 (the default) each target's
+// family of view formats (rt_view_formats), "strict" its own format alone.
+int rt_dcc_mode() {
+    static const int mode = [] {
         const char* e = std::getenv("BBHOST_RT_DCC");
-        return !(e && e[0] == '0');
+        if (!e || !*e) return 1;
+        if (std::strcmp(e, "strict") == 0) return 2;
+        return e[0] == '0' ? 0 : 1;
     }();
-    return listed;
+    return mode;
 }
 // BBHOST_COPY_ELIDE: 0 every copy made where asked (the default), 1 copies left unmade, 2 compare (below, with the ledger).
 // BBHOST_COPY_ELIDE as set - 0, 1, compare (2) - or -1 when it is not (copy_elide_decide: the device's default).
@@ -403,11 +409,11 @@ struct GfxPipeline {
     // and buffers in set 4 (tess_set_layout); built whole, never a library.
     bool gs_native = false;
     ShaderStage gs_es;
-    // The GPU particles as one vertex stage (gcn/gs_vertex.h), the default: the
-    // ES and the GS spliced (gs_vs_module, gs_as_vs), drawn indexed over a
-    // static list of its particles' triangles (one strip each, or quads) with
-    // no geometry stage. BBHOST_GX_PARTICLES=gs, a debug switch, draws with
-    // the geometry stage above instead.
+    // The GPU particles as one vertex stage (gcn/gs_vertex.h), the default but
+    // on GCN under AMD's driver (particle_path): the ES and the GS spliced
+    // (gs_vs_module, gs_as_vs), drawn indexed over a static list of its
+    // particles' triangles (one strip each, or quads) with no geometry stage.
+    // BBHOST_GX_PARTICLES=gs draws with the geometry stage above instead.
     bool gs_as_vs = false;
     bool gs_es_input = false;  // its ES takes Vulkan vertex input (a triangle GS's: the OnePass cube shadows')
     VkShaderModule gs_vs_module = VK_NULL_HANDLE;
@@ -1157,7 +1163,7 @@ std::atomic<std::uint64_t> g_tess_native_refusals{0}, g_tess_native_waits{0};
 // VS/PS - one whose GS GX did not carry - by its GS program and ES, which
 // draws nothing (the ES exports no position).
 std::atomic<std::uint64_t> g_gs_drawn{0};
-// Of them, as one vertex stage (the default; not with BBHOST_GX_PARTICLES=gs):
+// Of them, as one vertex stage (particle_path's kVs; not on GCN under AMD's driver):
 // the draws, the vertices they ran (their emitters' room, a particle's
 // vertices each) and the most particles one had room for.
 std::atomic<std::uint64_t> g_gs_vs_draws{0}, g_gs_vs_vertices{0};
@@ -1699,7 +1705,17 @@ void view_clear_apply_locked(RtImage& r, int why);
 // target's channel count, order, size and float-ness; mutable with no list
 // it never does. A target's views are the attachment's format and, for a T#
 // that reads it through an integer format, that format (render_target_view).
+//
+// AMD's own driver (PAL) on GFX8 (Polaris) is stricter than RADV about the
+// formats a compressed target may be viewed in. BBHOST_RT_DCC=strict lists
+// the target's own format alone - a view in another reads a copy
+// (render_target_view), as one outside a family does - so no driver has a
+// reason to leave it uncompressed.
 std::uint32_t rt_view_formats(VkFormat format, VkFormat* out) {
+    if (rt_dcc_mode() == 2) {
+        out[0] = format;
+        return 1;
+    }
     static const VkFormat kFamilies[][5] = {
         {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_R8G8B8A8_SNORM},
         {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UINT, VK_FORMAT_B8G8R8A8_SINT, VK_FORMAT_B8G8R8A8_SNORM},
@@ -7995,7 +8011,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         std::string why;
         if (!build_gs_es_stage(pl, s, vertex_input, why)) return fail("geometry-shader pipeline: " + why);
         // The ES and the GS as one vertex stage, or the pipeline is not built
-        // (BBHOST_GX_PARTICLES=gs, a debug switch: with the geometry stage).
+        // (particle_path's kGs - GCN under AMD's driver, or
+        // BBHOST_GX_PARTICLES=gs: with the geometry stage).
         // A triangle GS (the OnePass cube shadows') keeps its geometry stage.
         if (particle_path() == ParticlePath::kVs && s.prim == 1 && !build_gs_vertex_stage(pl, why))
             return fail("geometry-shader pipeline as a vertex stage: " + why);
@@ -11515,6 +11532,20 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         const auto w0 = std::chrono::steady_clock::now();
         const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &pl.pipeline) == VK_SUCCESS;
         note_pipeline_work(kWorkWhole, work_us_since(w0));
+        // BBHOST_PIPELINE_STATS where there are no libraries to relink (AMD's
+        // Windows driver has no VK_EXT_graphics_pipeline_library): the same
+        // whole pipeline once more with its statistics captured, written and
+        // let go, so the one drawn keeps the cache's build.
+        if (ok && pipeline_stats_wanted(pl.name)) {
+            static std::atomic<int> seq{0};
+            VkGraphicsPipelineCreateInfo again = gpci;
+            again.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+            VkPipeline p = VK_NULL_HANDLE;
+            if (vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &again, nullptr, &p) == VK_SUCCESS) {
+                write_pipeline_stats(p, pl.name + (pl.lean ? "-lean-" : "-") + std::to_string(seq.fetch_add(1)) + "-whole");
+                vkDestroyPipeline(g.device, p, nullptr);
+            }
+        }
         return ok;
     };
     if (g_dump_spirv) host_log("render: creating pipeline %s", pl.name.c_str());
@@ -15387,22 +15418,22 @@ thread_local bool t_elide_lookup = false;  // a draw's target lookups (draw_impl
 // exchanged for the images (the destination's is never made); else the copy is made there, before the pass begins.
 bool g_elide_draws = false;  // copy_elide_decide
 
-// BBHOST_COPY_ELIDE, or when it is not set the default for the device chosen: on for an integrated GPU, whose video
-// memory is system RAM and whose bandwidth the copies take (+4-5% on a Radeon 680M at 1080p), off elsewhere for now: a
-// discrete GPU at 1080p is mostly limited by the CPU, where elision has not been shown to pay yet. Decided once, before
-// anything is drawn, and said once.
+// BBHOST_COPY_ELIDE, or when it is not set the default: on. An integrated GPU's video memory is system RAM, whose
+// bandwidth the copies take (+4-5% on a Radeon 680M at 1080p); a discrete one limited by its GPU spends the copies'
+// time too (an RX 580 at 2560x1440 in Central Yharnam: 0.71 ms less GPU time a flip, 49.4 -> 51.3 fps, none lost),
+// for about 0.5 ms more of the command processor's a flip. Decided once, before anything is drawn, and said once.
 void copy_elide_decide(bool integrated) {
     static bool decided = false;
     if (decided) return;
     decided = true;
     const int env = copy_elide_env();
-    g_copy_elide = env >= 0 ? env : integrated ? 1 : 0;
+    g_copy_elide = env >= 0 ? env : 1;
     const char* const e = std::getenv("BBHOST_COPY_ELIDE_DRAWS");
     g_elide_draws = g_copy_elide && !(e && e[0] == '0');
     host_log("render: copy elision %s (%s)", g_copy_elide == 2 ? "in compare mode" : g_copy_elide ? "on" : "off",
-             env >= 0          ? "BBHOST_COPY_ELIDE"
-             : integrated      ? "the default for an integrated GPU; BBHOST_COPY_ELIDE=0 turns it off"
-                               : "the default for a GPU that is not integrated; BBHOST_COPY_ELIDE=1 turns it on");
+             env >= 0     ? "BBHOST_COPY_ELIDE"
+             : integrated ? "the default, an integrated GPU; BBHOST_COPY_ELIDE=0 turns it off"
+                          : "the default, a discrete GPU; BBHOST_COPY_ELIDE=0 turns it off");
 }
 thread_local std::uint64_t t_elide_bound[9];  // the draw's noted attachments (bases)
 thread_local int t_elide_bound_n = 0;

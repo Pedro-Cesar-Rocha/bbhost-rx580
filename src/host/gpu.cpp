@@ -4834,22 +4834,35 @@ bool init_locked() {
         dp.pNext = &drv;
         vkGetPhysicalDeviceProperties2(g.phys, &dp);
         g.driver_id = drv.driverID;
-        gcn::set_legacy_mul_select(drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE);
+        const bool amd_pal = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+        gcn::set_legacy_mul_select(amd_pal);
+        // A colour export's f16 rounding left to AMD's own drivers, whose
+        // export converts with v_cvt_pkrtz_f16_f32 as GCN's does (gcn/half.h
+        // device_export_rtz): on an RX 580 (no shaderFloat16) the integer
+        // rounding was 22 components of the G-buffer pixel shader's exports,
+        // ~150 of its 684 instructions and the 22 registers its peak of 66
+        // VGPRs held. BBHOST_EXPORT_DEVICE_RTZ=0 keeps it, =1 asks for it on
+        // any device (whose own export may round to nearest: a half's last bit).
+        {
+            const char* x = std::getenv("BBHOST_EXPORT_DEVICE_RTZ");
+            const bool on = x && *x ? x[0] != '0' : amd_pal;
+            gcn::set_device_export_rtz(on);
+            host_log("gpu: colour exports' f16 rounding toward zero %s", on ? "by the device's export (BBHOST_EXPORT_DEVICE_RTZ=0 rounds in the shader)"
+                                                                            : "in the shader");
+        }
         host_log("gpu: legacy multiplies' zero rule as %s", gcn::legacy_mul_plain() ? "nothing (BBHOST_LEGACY_MUL=plain)"
                                                              : gcn::legacy_mul_min_form() ? "min(|a|, |b|) == 0" : "a == 0 || b == 0");
         host_log("gpu: f16 rounding toward zero by the device: %s (shaderFloat16 %d, RTZ %d, denorm preserve %d)", native ? "yes" : "no",
                  static_cast<int>(q12.shaderFloat16), static_cast<int>(p12.shaderRoundingModeRTZFloat16),
                  static_cast<int>(p12.shaderDenormPreserveFloat16));
         // The GPU particles (the draws that bind a geometry shader): as one
-        // vertex stage on every device; BBHOST_GX_PARTICLES=gs, a debug switch,
-        // draws them with their geometry shader (on GCN under AMD's driver
-        // those came out as streaks across the screen).
+        // vertex stage, or with their geometry shader on GCN under AMD's
+        // driver (particle_path, decided here: the driver and subgroup sizes
+        // are known by now).
         if (particle_path() == ParticlePath::kGs) {
-            host_log("gpu: GPU particles drawn with their geometry shader (BBHOST_GX_PARTICLES=gs, a debug switch%s)",
-                     (drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE) && g.subgroup_min == 64 &&
-                             g.subgroup_max == 64
-                         ? "; GCN under AMD's driver, where they come out as streaks"
-                         : "");
+            host_log("gpu: GPU particles drawn with their geometry shader (%s; BBHOST_GX_PARTICLES=vs draws them as one vertex stage)",
+                     std::getenv("BBHOST_GX_PARTICLES") ? "BBHOST_GX_PARTICLES=gs"
+                                                        : "the default for GCN under AMD's driver, where the vertex stage drew streaks");
         } else {
             host_log("gpu: GPU particles drawn as one vertex stage, without a geometry shader (BBHOST_GX_PARTICLES=gs draws them with it)");
         }
@@ -10233,10 +10246,24 @@ bool host_gpu_gds_counters() {
     return on;
 }
 
+// The GPU particles' path, decided at the device's start (after its driver and
+// subgroup sizes are known): BBHOST_GX_PARTICLES=gs or =vs as asked, else one
+// vertex stage - but with the geometry shader on GCN under AMD's own driver
+// (its only subgroup size 64: an RX 580), where the vertex stage drew the
+// standard particles (8e3f8dc4+b6e87124) as streaks across the whole screen
+// in Iosefka's clinic, capped or not, with or without the emit gate and the
+// arguments' pass - 16.9M fragments, 2.3 ms of the GPU's 19 at 2560x1440 -
+// and the geometry shader drew them as the game does (52.7 -> 59.1 fps). The
+// geometry shader had drawn the Hunter's Dream's as streaks there in earlier
+// versions: =vs is the comparison where it still does.
 ParticlePath gpu::particle_path() {
     static const ParticlePath p = [] {
         const char* e = std::getenv("BBHOST_GX_PARTICLES");
-        return e && std::strcmp(e, "gs") == 0 ? ParticlePath::kGs : ParticlePath::kVs;
+        if (e && std::strcmp(e, "gs") == 0) return ParticlePath::kGs;
+        if (e && std::strcmp(e, "vs") == 0) return ParticlePath::kVs;
+        const bool gcn_amd = (g.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || g.driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE) &&
+                             g.subgroup_min == 64 && g.subgroup_max == 64;
+        return gcn_amd ? ParticlePath::kGs : ParticlePath::kVs;
     }();
     return p;
 }

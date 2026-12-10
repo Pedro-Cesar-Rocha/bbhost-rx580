@@ -44,6 +44,12 @@ std::atomic<bool> g_native_half_rtz{false};
 void set_native_half_rtz(bool on) { g_native_half_rtz.store(on, std::memory_order_relaxed); }
 bool native_half_rtz() { return g_native_half_rtz.load(std::memory_order_relaxed) && export_rtz_on(); }
 
+namespace {
+std::atomic<bool> g_device_export_rtz{false};
+}
+void set_device_export_rtz(bool on) { g_device_export_rtz.store(on, std::memory_order_relaxed); }
+bool device_export_rtz() { return g_device_export_rtz.load(std::memory_order_relaxed) && export_rtz_on(); }
+
 bool program_allows_native_half_rtz(const Program& prog) {
     for (const Inst& in : prog.insts) {
         const char* n = mnemonic(in);

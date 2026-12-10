@@ -4518,11 +4518,16 @@ private:
             return;
         }
         std::vector<Id> comps(4, cf(0.0f));
+        // A colour target the device's export rounds toward zero itself (gcn/half.h device_export_rtz).
+        const bool device_rtz = !vertex && in.tgt < 8 && device_export_rtz();
         if (in.compr) {
             for (std::uint32_t pair = 0; pair < 2; ++pair) {
                 if (!((in.dmask >> (pair * 2)) & 3)) continue;
                 if (const auto pk = packed_pairs.find(value(256 + in.vsrc[pair]).id); pk != packed_pairs.end() && pk->second.block == m.blocks()) {
-                    if (native_rtz) {
+                    if (device_rtz) {
+                        comps[pair * 2] = pk->second.lo;
+                        comps[pair * 2 + 1] = pk->second.hi;
+                    } else if (native_rtz) {
                         const Id v2 = m.emit(spv::OpCompositeConstruct, t_v2f, {pk->second.lo, pk->second.hi});
                         const Id r = m.emit(spv::OpFConvert, t_v2f, {m.emit(spv::OpFConvert, t_v2h, {v2})});
                         comps[pair * 2] = m.emit(spv::OpCompositeExtract, t_f32, {r, 0u});
@@ -4539,7 +4544,18 @@ private:
                     // toward zero where the pack was written, the old word decoded elsewhere.
                     const Id w = as_u(src);
                     Id r0, r1, d0, d1;
-                    if (native_rtz) {
+                    if (device_rtz) {
+                        r0 = mp->second.pair.lo;
+                        r1 = mp->second.pair.hi;
+                        if (native_rtz) {
+                            const Id d = m.emit(spv::OpFConvert, t_v2f, {m.emit(spv::OpBitcast, t_v2h, {w})});
+                            d0 = m.emit(spv::OpCompositeExtract, t_f32, {d, 0u});
+                            d1 = m.emit(spv::OpCompositeExtract, t_f32, {d, 1u});
+                        } else {
+                            d0 = unpack_half(ibin(spv::OpBitwiseAnd, w, cu(0xffff)));
+                            d1 = unpack_half(ibin(spv::OpShiftRightLogical, w, cu(16)));
+                        }
+                    } else if (native_rtz) {
                         const Id r = m.emit(spv::OpFConvert, t_v2f,
                                             {m.emit(spv::OpFConvert, t_v2h, {m.emit(spv::OpCompositeConstruct, t_v2f, {mp->second.pair.lo, mp->second.pair.hi})})});
                         r0 = m.emit(spv::OpCompositeExtract, t_f32, {r, 0u});
@@ -6593,15 +6609,39 @@ private:
         }();
         return on;
     }
+    // BBHOST_LIFT_BRANCH_NEST (on unless 0): a region may branch with whole
+    // loops and ifs inside it - every branch in it lands inside it, and no
+    // kill region opens in it - their constructs nesting in its then block. A
+    // 720p YEBIS pass (0b0acf50+cbbca5dc), its taps a uniform loop inside an
+    // s_cbranch_execz region, ran 2146 instructions on an RX 580 - 854 of them
+    // the selects of writes under EXEC - to the console's 218.
+    static bool lift_branch_nest_on() {
+        static const bool on = [] {
+            const char* e = std::getenv("BBHOST_LIFT_BRANCH_NEST");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
     bool region_branchable(const Region& r) const {
         if (r.kill || r.disabled || r.exec_before.constant || r.exec_before.kind != Kind::Lane) return false;
+        if (lift_branch_nest_on()) {
+            for (const Region& o : regions) {
+                if (&o != &r && o.kill && o.start >= r.start && o.start < r.end) return false;  // a kill region within
+            }
+        }
         for (const Inst& in : prog.insts) {
             if (in.offset < r.start || in.offset >= r.end) continue;
             const char* n = mnemonic(in);
             if (!n) return false;
             if (in.enc == Enc::EXP || in.enc == Enc::DS) return false;
             if (in.enc == Enc::SOPP) {
-                if (is_branch(in) && in.op != 8) return false;  // an if, a kill region, a loop (s_cbranch_execz: a region within)
+                // An if or a loop wholly inside the region (its branches land
+                // in it, or at its end, where a loop's exit and an if opened
+                // after the region close before it) nests in the then block;
+                // one reaching out of it, and every other branch, keeps it a select.
+                const std::uint32_t target = in.offset + 4 + static_cast<std::uint32_t>(in.imm) * 4;
+                const bool inside = target >= r.start && target <= r.end;
+                if (is_branch(in) && in.op != 8 && !(lift_branch_nest_on() && inside && in.op != 9)) return false;  // (s_cbranch_execz: a region within)
                 if (in.op == 1 || in.op == 10 || (in.op >= 16 && in.op <= 18)) return false;  // s_endpgm, s_barrier, s_sendmsg(halt), s_trap
             }
             const std::string s(n);
