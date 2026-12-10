@@ -62,6 +62,9 @@ struct PadState {
 bool host_window_start(int width, int height, const char* title);
 // Pump events once. Returns false when the user asked to quit.
 bool host_window_pump();
+// Waits for the window's next event - a key, the mouse, a pad - or `us`,
+// whichever is first, for the pump's loop (main.cpp).
+void host_window_wait_event_us(std::uint64_t us);
 // Ends the run as closing the window does (the title menu's Quit Game). Any thread.
 void host_window_request_quit();
 void host_window_stop();

@@ -733,19 +733,50 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         if (!SDL_OpenURL(l.url)) host_log("setup: link: %s did not open: %s", l.url, SDL_GetError());
     };
 
-    // The window's pace: 30 frames a second at most. V-Sync alone left the loop
-    // drawing as fast as it could wherever the driver ignores it - a driver
-    // setting that turns it off, a backend without it, a window the compositor
-    // stopped showing - a whole core spent on a settings page. Each frame's
-    // deadline moves on by a thirtieth of a second on SDL's nanosecond clock,
-    // and what is left of it is slept after the present; a frame that ran a
-    // whole frame past it starts the count again rather than hurrying to
-    // catch up.
-    constexpr Uint64 kFrameNs = SDL_NS_PER_SECOND / 30;
+    // The window's pace. While the player is using it - the pointer, the
+    // wheel, keys or a pad within the last two seconds, an item held, a
+    // compile running - it draws at the display's refresh (60 to 240 a
+    // second): at the 30 it drew before, a hover, a press or a scroll showed
+    // up to 33 ms late and moved in steps, the lag the menu was felt to have
+    // on a 144 or 180 Hz screen. Left alone it falls back to 60 a second with
+    // the animations on, and with them off waits for the next event (a tenth
+    // of a second at most, so a compile's or a test's progress still shows).
+    // The cap stays besides V-Sync: alone it left the loop drawing as fast as
+    // it could wherever the driver ignores it - a driver setting that turns it
+    // off, a backend without it, a window the compositor stopped showing - a
+    // whole core spent on a settings page. Each frame's deadline moves on by
+    // one period on SDL's nanosecond clock, and what is left of it is slept
+    // after the present; a frame that ran a whole period past it starts the
+    // count again rather than hurrying to catch up.
+    constexpr Uint64 kActiveNs = 2 * SDL_NS_PER_SECOND;
+    auto display_period = [&]() -> Uint64 {
+        const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win));
+        const float hz = m && m->refresh_rate > 1.0f ? std::clamp(m->refresh_rate, 60.0f, 240.0f) : 60.0f;
+        return static_cast<Uint64>(static_cast<double>(SDL_NS_PER_SECOND) / static_cast<double>(hz));
+    };
     Uint64 frame_due = SDL_GetTicksNS();
+    Uint64 input_at = frame_due;  // the last input the window had
     while (!done) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            switch (ev.type) {
+            case SDL_EVENT_MOUSE_MOTION:
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+            case SDL_EVENT_MOUSE_WHEEL:
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            case SDL_EVENT_GAMEPAD_BUTTON_UP:
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+            case SDL_EVENT_WINDOW_RESIZED:
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                input_at = SDL_GetTicksNS();
+                break;
+            default:
+                break;
+            }
             // The Controls page choosing a binding takes the next press first.
             if (controls_capture_event(ev)) continue;
             ImGui_ImplSDL3_ProcessEvent(&ev);
@@ -2457,11 +2488,18 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 shot_at = ImGui::GetTime() + (shot == kPageCount ? 0.6 : 1.0);
             }
         }
+        const bool active = test || compiling || ImGui::IsAnyItemActive() || SDL_GetTicksNS() - input_at < kActiveNs;
         SDL_RenderPresent(ren);
-        frame_due += kFrameNs;
         const Uint64 now = SDL_GetTicksNS();
+        if (!active && !animations) {
+            SDL_WaitEventTimeout(nullptr, 100);
+            frame_due = SDL_GetTicksNS();
+            continue;
+        }
+        const Uint64 period = active ? display_period() : SDL_NS_PER_SECOND / 60;
+        frame_due += period;
         if (now < frame_due) SDL_DelayNS(frame_due - now);
-        else if (now - frame_due > kFrameNs) frame_due = now;
+        else if (now - frame_due > period) frame_due = now;
     }
 
     // Closing the window while a compile runs: it is told to stop and write

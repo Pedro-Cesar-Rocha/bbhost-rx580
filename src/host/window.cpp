@@ -2485,6 +2485,29 @@ bool window_start_impl(int width, int height, const char* title) {
 
 MouseState host_mouse_state();
 
+// The pump's loop slept 4 ms between pumps, so a press or a mouse movement
+// waited up to 4 ms (2 on average) in Windows' queue before the game could
+// read it. It waits for the next event instead - SDL wakes it when one comes,
+// or polls each millisecond where pads are open - and pumps at most 2000
+// times a second, so a mouse that reports at 8000 Hz does not spin it.
+void host_window_wait_event_us(std::uint64_t us) {
+#if defined(BBHOST_HAVE_SDL3)
+    if (g_active) {
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point last{};
+        const Clock::time_point now = Clock::now();
+        if (now - last < std::chrono::microseconds(500)) {
+            host_sleep_us(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::microseconds(500) - (now - last)).count()));
+        }
+        SDL_WaitEventTimeout(nullptr, static_cast<Sint32>(std::max<std::uint64_t>(us / 1000, 1)));
+        last = Clock::now();
+        return;
+    }
+#endif
+    host_sleep_us(us);
+}
+
 bool host_window_pump() {
 #if defined(BBHOST_HAVE_SDL3)
     if (!g_active) {

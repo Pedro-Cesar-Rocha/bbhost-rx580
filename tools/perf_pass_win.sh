@@ -110,7 +110,7 @@ rm -f "$out/data/bbhost/gpu-device-lost.txt" "$out/$NAME.perfmon"
 # Title: Cross through the "press any button", Continue and any notice.
 taps=${PERF_TAPS-"20:cross,25:cross,30:cross,35:cross,40:cross,45:cross,50:cross"}
 reqs=()
-if [ "${PERF_MENUTAP:-0}" = 1 ] || [ -n "${PERF_DUMP_AT:-}" ]; then
+if [ "${PERF_MENUTAP:-0}" = 1 ] || [ -n "${PERF_DUMP_AT:-}" ] || [ -n "${PERF_REQUESTS:-}" ]; then
     reqdir="$root/$out/req"
     rm -rf "$out/req"
     mkdir -p "$out/req"
@@ -124,6 +124,18 @@ if [ "${PERF_MENUTAP:-0}" = 1 ] || [ -n "${PERF_DUMP_AT:-}" ]; then
             t=$((t + 1))
             if [ "${PERF_MENUTAP:-0}" = 1 ] && [ $t -le "${PERF_MENUTAP_SECONDS:-70}" ] && [ $((t % 2)) = 0 ]; then
                 echo "menutap confirm 1500" > "$out/req/tap-$t.tmp" && mv "$out/req/tap-$t.tmp" "$out/req/tap-$(printf %04d $t).req"
+            fi
+            # PERF_REQUESTS="s:request[;s:request...]": test requests at those
+            # seconds (hle/video.cpp), e.g. "60:travel 2402950" with
+            # BBHOST_TEST_WARP=1 - a lamp travel, as the headstones do.
+            if [ -n "${PERF_REQUESTS:-}" ]; then
+                k=0
+                IFS=';' read -ra wanted <<< "$PERF_REQUESTS"
+                for w in "${wanted[@]}"; do
+                    k=$((k + 1))
+                    [ "${w%%:*}" = "$t" ] || continue
+                    echo "${w#*:}" > "$out/req/r$k-$t.tmp" && mv "$out/req/r$k-$t.tmp" "$out/req/r-$(printf %04d $t)-$k.req"
+                done
             fi
             case "$dumps" in *",$t,"*)
                 # Relative to the run's folder (the repository's): a request's

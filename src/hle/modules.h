@@ -191,6 +191,15 @@ void hle_video_set_fps_cap(int fps);  // video.fps_cap (upper bound on presented
 // A frame rate set after that applies on the next run.
 void hle_video_set_game_pace(int fps);
 int hle_video_game_pace();  // the pace hle_video_set_game_pace was given; -1 before it is
+// The low-latency gate (engine/frame_rate.cpp): the game's flips called and not
+// yet completed - frames on their way through the command processor and the
+// GPU - and whether flips complete as soon as their frame has run (above 60,
+// uncapped, a loading screen) rather than on a vblank.
+int hle_video_flips_in_flight();
+bool hle_video_flips_at_once();
+// Waits until at most `most` of the game's flips are in flight, or `timeout_ns`
+// has passed; the ns it waited.
+std::uint64_t hle_video_wait_flips_in_flight(int most, std::uint64_t timeout_ns);
 void hle_video_set_loading_uncapped(bool on);  // flips complete at once while a loading screen is up (engine/loading.cpp)
 std::uint64_t hle_video_loading_unshown();      // loading flips completed without being shown, so far (video.cpp)
 void hle_dialog_set_default_name(const char* name, bool type_in_window);  // IME text (player.name) and whether to type it

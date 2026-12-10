@@ -202,7 +202,22 @@ void post_flip_event(VideoPort& p) {
     equeue_post(p.flip_eq, ev);
 }
 
+// The game's flips called and not yet completed (hle_video_flips_in_flight):
+// one more at each call, one less at each completion, never under 0 (a flip
+// completed that no call counted - the first ones, a port opened again).
+std::atomic<int> g_in_flight{0};
+std::mutex g_in_flight_mu;
+std::condition_variable g_in_flight_cv;
+void in_flight_called() { g_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+void in_flight_done() {
+    int n = g_in_flight.load(std::memory_order_acquire);
+    while (n > 0 && !g_in_flight.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel)) {
+    }
+    g_in_flight_cv.notify_all();
+}
+
 void finish_flip_locked(VideoPort& p, int buffer, std::int64_t arg) {
+    in_flight_done();
     p.current_buffer = buffer;
     p.flip_arg = arg;
     p.submit_tsc = rdtsc_now();
@@ -1052,6 +1067,7 @@ GUEST_ABI int hle_video_flip(int handle, int buffer, int, std::int64_t arg) {
     if (p->flip_queue.size() >= 4) {
         return static_cast<int>(0x80290012);  // SCE_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL
     }
+    in_flight_called();
     PresentFlip flip;
     flip.arrived_ns = steady_ns();
     p->flip_queue.push_back({buffer, arg, host_gpu_draw_mark(), g_flip_after_gpu ? host_gpu_work_needs() : 0, flip, false});
@@ -1171,6 +1187,7 @@ std::string hle_video_pacing_window() {
 }
 
 std::uint64_t hle_video_note_flip_call(std::int64_t arg) {
+    in_flight_called();  // Gnm's submit and flip: completed by hle_video_finish_flip's path
     if (!g_flip_keeper && !g_flip_looks_timeline) return 0;
     std::lock_guard<std::mutex> lock(g_vo_mu);
     const std::uint64_t looked = g_flip_asked && std::this_thread::get_id() == g_flip_thread ? g_first_look_ns : 0;
@@ -1213,6 +1230,24 @@ void hle_video_set_game_pace(int fps) {
 }
 
 int hle_video_game_pace() { return g_game_pace.load(std::memory_order_relaxed); }
+
+int hle_video_flips_in_flight() { return g_in_flight.load(std::memory_order_acquire); }
+bool hle_video_flips_at_once() {
+    return g_flip_uncapped.load(std::memory_order_relaxed) || g_flip_loading.load(std::memory_order_relaxed);
+}
+std::uint64_t hle_video_wait_flips_in_flight(int most, std::uint64_t timeout_ns) {
+    if (g_in_flight.load(std::memory_order_acquire) <= most) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto until = t0 + std::chrono::nanoseconds(timeout_ns);
+    std::unique_lock<std::mutex> lk(g_in_flight_mu);
+    // A completion notifies without the lock: the wait is a short one, again.
+    while (g_in_flight.load(std::memory_order_acquire) > most) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= until) break;
+        g_in_flight_cv.wait_for(lk, std::min<std::chrono::steady_clock::duration>(until - now, std::chrono::microseconds(500)));
+    }
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+}
 
 void hle_video_set_fps_cap(int fps) {
     // The game's pace is chosen when it starts (engine/frame_rate.h): its

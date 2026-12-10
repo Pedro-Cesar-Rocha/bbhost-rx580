@@ -134,6 +134,9 @@ struct Page {
     // the sequence of the newest such write over it, gx_submit the
     // submissions made when that was asked.
     bool told = false;
+    // Told and write-watched as well (BBHOST_SHADOW_TOLD_WATCH): a CPU write
+    // GX's calls did not tell still marks it.
+    bool told_watched = false;
     std::uint64_t told_seq = 0, gx_written = 0, gx_submit = 0;
     // Told and copied while a renamed copy over it was still outstanding
     // (handed out, not yet written back by GX): its CPU writes may not have
@@ -943,6 +946,25 @@ std::uint64_t g_told_copies = 0, g_watched_partial = 0, g_watched_none = 0, g_to
               g_told_unmapped = 0;
 std::uint64_t g_verify_stale_told = 0, g_verify_stale_told_read = 0;
 
+// BBHOST_SHADOW_TOLD_WATCH=0|1: told pages are write-watched as well (1,
+// the default), their copy let go at a CPU write GX's calls did not tell.
+// The told rule does not hold for every page: in Central Yharnam, walking,
+// attacking and breaking things for two minutes, BBHOST_SHADOW_VERIFY=1 found
+// 232 of 2,022 told page copies changed under the draws that bound them with
+// no told write - most on pages renamed copies had been on, holding what the
+// pool's commits write without a word (frame constants a vertex stage fetches:
+// 2560, 1440, the far plane's 3000) - and those draws read the copy's zeros
+// or its old contents: vertices pulled to the origin, the black spikes over
+// broken objects, and normals of zero length shading NaN. Watched, the same
+// route found none stale; the watch caught 13,731 such writes, at ~3,000
+// faults (20-30 ms of the game's threads) and ~1.5 times the page copies in
+// five seconds, at the same frame rate. 0: told pages unwatched, as before.
+const bool g_told_watch = [] {
+    const char* e = std::getenv("BBHOST_SHADOW_TOLD_WATCH");
+    return !(e && e[0] == '0');
+}();
+std::uint64_t g_told_watched_copies = 0, g_told_watch_caught = 0;
+
 // The newest GX write over a told page is one its copy predates, and the
 // submission walked now was made after that write was asked for (the CPU has
 // written by the time a submission that draws it is made; one made before
@@ -974,7 +996,12 @@ bool written(Page& pg) {
 bool page_written(Page& pg) {
     if (!pg.told) return written(pg);
     if (pg.provisional) return true;  // its copy held for the recording it was made in
-    return told_written(pg, true);
+    if (told_written(pg, true)) return true;
+    if (pg.told_watched && written(pg)) {  // a write GX's calls did not tell
+        ++g_told_watch_caught;
+        return true;
+    }
+    return false;
 }
 
 void go_dynamic(Mirror& m, std::uint32_t p, std::uint64_t va, const char* why) {
@@ -1782,7 +1809,7 @@ void shadow_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
             const std::uint32_t limit = told_class[p - p0] == 1 && page_handed(chunk, p) ? kMaxUploadsHanded : kMaxUploads;
             if (!pg.provisional && uploads + 1 > limit) break;  // the loop sends it to host memory and stops there
             if (pg.provisional && pg.provisional_run + 1 >= kMaxProvisionalRun) break;
-            if (told_class[p - p0] == 1) {
+            if (told_class[p - p0] == 1 && !g_told_watch) {  // watched as well, it stays in the run
                 arm_run(run, p);
                 run = p + 1;
             }
@@ -1881,12 +1908,13 @@ void shadow_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
         // page GX buffers cover is told of its writes instead (told_written).
         const std::uint64_t lo = std::max(page_va, map_lo), hi = std::min(page_va + kPageBytes, map_hi);
         const bool told = told_class[p - p0] ? told_class[p - p0] == 1 : page_told(p);
-        if (told && !g_verify_watch_told) {
+        const bool watch_told = told && g_told_watch;  // BBHOST_SHADOW_TOLD_WATCH
+        if (told && !g_verify_watch_told && !watch_told) {
             pg.watch = WriteWatch{};
             pg.alias_watch = WriteWatch{};
             pg.alias_va = 0;
             ++g_told_copies;
-        } else if (told) {
+        } else if (told && !watch_told) {
             // Watched for the census only (BBHOST_SHADOW_VERIFY=2): told all the same.
             ++g_told_copies;
             pg.watch = WriteWatch{};
@@ -1895,7 +1923,14 @@ void shadow_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
             pg.alias_watch = WriteWatch{};
             pg.alias_va = 0;
         } else {
-            if (g_shadow_gx) ++(gx_resource_overlapping(lo, hi - lo, nullptr) ? g_watched_partial : g_watched_none);
+            // Watched: GX does not tell its writes, or it does and the watch
+            // catches those it does not (BBHOST_SHADOW_TOLD_WATCH).
+            if (watch_told) {
+                ++g_told_copies;
+                ++g_told_watched_copies;
+            } else if (g_shadow_gx) {
+                ++(gx_resource_overlapping(lo, hi - lo, nullptr) ? g_watched_partial : g_watched_none);
+            }
             pg.watch.owner = pg.alias_watch.owner = kWatchOwnerMirror;
             if (!(prearmed[p - p0] & 1) && !hle_kernel_write_watch(lo, hi - lo, pg.watch)) {
                 go_dynamic(*m, p, page_va, "cannot be write-watched");
@@ -1907,6 +1942,7 @@ void shadow_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
             if (!(prearmed[p - p0] & 2)) pg.alias_va = hle_kernel_write_watch_alias(lo, hi - lo, pg.alias_watch);
         }
         pg.told = told;
+        pg.told_watched = watch_told;
         pg.told_seq = g_told_seq;
         const bool provisional = told && g_shadow_handed && page_unsettled(chunk, p);
         if (!provisional) pg.provisional_run = 0;
@@ -2792,7 +2828,7 @@ void verify_batch_locked() {
             if (!hle_kernel_va_mapped(pg.va, pg.bytes)) continue;
             ++g_verify_checked;
             if (fnv1a(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(pg.va)), pg.bytes) == pg.hash) continue;
-            if (pg.told ? pg.gx_written > pg.told_seq : written(pg)) continue;  // a write the next check will see anyway
+            if (pg.told ? pg.gx_written > pg.told_seq || (pg.told_watched && written(pg)) : written(pg)) continue;  // a write the next check will see anyway
             if (pg.told && pg.provisional) continue;  // copied again at the next recording, outstanding renamed copies over it
             bool read_changed = !pg.told;  // a watched page's change is one either way
             if (pg.told) {
@@ -3524,6 +3560,13 @@ std::string shadow_report() {
             char hd[96];
             std::snprintf(hd, sizeof(hd), "; hand-outs the full queue dropped %llu", static_cast<unsigned long long>(dropped));
             told += hd;
+        }
+        {
+            char tw[160];
+            std::snprintf(tw, sizeof(tw), "; told pages watched as well %llu (BBHOST_SHADOW_TOLD_WATCH=%d), writes they told none of %llu",
+                          static_cast<unsigned long long>(g_told_watched_copies), g_told_watch ? 1 : 0,
+                          static_cast<unsigned long long>(g_told_watch_caught));
+            told += tw;
         }
         if (g_verify) {
             char vt[96];

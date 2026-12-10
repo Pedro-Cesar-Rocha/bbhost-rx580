@@ -346,7 +346,8 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
             // step whenever the timer resolution is not raised (before the
             // first host_sleep_us used to raise it, or a hidden window on
             // Windows 11 without the power-throttling opt-out).
-            host_sleep_us(windowed ? 4000 : 50000);
+            if (windowed) host_window_wait_event_us(4000);  // or the next input, whichever is first
+            else host_sleep_us(50000);
         }
     };
 #if defined(_WIN32)

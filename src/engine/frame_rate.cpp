@@ -1881,6 +1881,61 @@ void retarget(int want) {
 
 void convert_live(int want);
 
+// The low-latency gate. Above 60 and uncapped a flip completes as soon as the
+// GPU has run its frame, and nothing else holds the game back: when the GPU is
+// the bottleneck, the game's own swap chain (two flips in flight,
+// Gnm_WaitAndSubmitFlip) lets its main loop start a frame - and read the
+// input, at its start, here - with two flips still in flight every time, and
+// then wait for its render thread inside the frame (an RX 580 at 2560x1440 in
+// Central Yharnam: 2 in flight at 100% of frame starts, the main loop's own
+// waits 14.6 ms a frame). Here a frame does not start while more than `most`
+// of the game's flips are in flight (hle_video_flips_in_flight): the main
+// loop waits for the GPU before it reads the input instead of after, so the
+// press it reads is that much newer when the frame is drawn - there its own
+// waits went to 0.7 ms, at 49.9 fps against 49.7. One in flight keeps a frame
+// queued for the GPU while the next is made; 0 starved it (39.7 fps). Not on
+// a loading screen, not while flips wait for a vblank (30 and 60: the vblank
+// holds the game already); a wait gives up after 50 ms. BBHOST_LOW_LATENCY:
+// the most in flight (1 by default), or "off" - counted, never held.
+struct LatencyGate {
+    int most = 1;  // -1: off (counted only)
+    std::uint64_t frames = 0, held = 0, held_ns = 0, timeouts = 0, depth[4] = {};
+    std::uint64_t windows = 0;
+};
+LatencyGate g_latency = [] {
+    LatencyGate g;
+    if (const char* e = std::getenv("BBHOST_LOW_LATENCY"); e && *e) {
+        if (e[0] >= '0' && e[0] <= '9') g.most = std::clamp(std::atoi(e), 0, 8);
+        else g.most = -1;
+    }
+    return g;
+}();
+
+void latency_gate() {
+    LatencyGate& g = g_latency;
+    if (!hle_video_flips_at_once() || loading_screen_up()) return;
+    const int n = hle_video_flips_in_flight();
+    ++g.frames;
+    ++g.depth[std::min(n, 3)];
+    if (g.most >= 0 && n > g.most) {
+        g.held_ns += hle_video_wait_flips_in_flight(g.most, 50000000ull);
+        ++g.held;
+        if (hle_video_flips_in_flight() > g.most) ++g.timeouts;
+    }
+    if (g.frames < 1800) return;
+    // The first windows, then one in eight.
+    if (g.windows++ < 4 || g.windows % 8 == 0) {
+        const double f = static_cast<double>(g.frames);
+        host_log("latency: frames in flight as a frame starts, over %llu frames: 0 %.0f%%, 1 %.0f%%, 2 %.0f%%, 3+ %.0f%%; held %llu "
+                 "(%.2f ms a frame), %llu waits given up (BBHOST_LOW_LATENCY=%s)",
+                 static_cast<unsigned long long>(g.frames), 100.0 * g.depth[0] / f, 100.0 * g.depth[1] / f, 100.0 * g.depth[2] / f,
+                 100.0 * g.depth[3] / f, static_cast<unsigned long long>(g.held), static_cast<double>(g.held_ns) / 1e6 / f,
+                 static_cast<unsigned long long>(g.timeouts), g.most < 0 ? "off" : std::to_string(g.most).c_str());
+    }
+    g.frames = g.held = g.held_ns = g.timeouts = 0;
+    for (std::uint64_t& d : g.depth) d = 0;
+}
+
 // rdi: the frame-time manager.
 GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* saved) {
     sound_wake_frame();  // the frame's work is done: its sound requests go to a pass now (engine/sound_wake.h)
@@ -1910,6 +1965,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         RealClock clock;
         g_fast_target = converted && (g_bench_uncapped || loading_fast_now());
         const float target = pace_target();
+        latency_gate();  // before the limiter, which counts from the last frame's start
         const std::uint64_t wait_t0 = host_clock_monotonic_ns();
         sprj_flipper_update(f, clock, target);
         // The bottleneck meter (host/perf_meter.h): the limiter's wait and the

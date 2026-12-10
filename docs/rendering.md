@@ -384,7 +384,14 @@ unmap calls. The device-local copies of vertex and index data are told what
 changed by GX's calls as well: the renamed copy a Map hands out is copied
 again until GX writes it back or frees it, and a creation with data marks the
 memory it fills. Only memory no call tells of - the engine's own rings outside
-GX, YEBIS's buffers - is still noticed by write-protecting its pages.
+GX, YEBIS's buffers - was noticed by write-protecting its pages; the told
+pages are now write-protected as well, because the calls do not tell every
+write: the pool's commits write frame constants that a vertex stage fetches
+without a word, and the CPU fills buffers after the creation that told them.
+In Central Yharnam `BBHOST_SHADOW_VERIFY=1` found 232 of 2,022 told page
+copies stale under the draws that read them (zeros where vertices were: black
+spikes over broken objects), and none with the watch, at the same frame rate
+(`BBHOST_SHADOW_TOLD_WATCH=0`: told pages unwatched, as before).
 A draw names its targets' resource generations, so the image at a target's
 base is the drawing resource's from its first draw; copies and texture binds
 take a target there only if it is their resource's - drawn since the
@@ -511,6 +518,17 @@ Every shader the game creates goes through the lifter. One it refuses is transla
 | Compute | all 38 in the bundles, and the 6 of the executable's own (GX's and YEBIS's) that the 12 places dispatch | 100% of dispatches | The executable carries 24 more, lifted when first dispatched; none is dispatched at the 12 places. |
 
 A draw whose setup the lifter hasn't seen still falls back to the translator. The exit report counts those by reason, and `BBHOST_LIFT_TESS` and the other switches turn the lifted paths off for comparison.
+
+A VGPR that GCN writes under a varying EXEC is lifted as a select between the written word and the old one. Inside a divergent `if`, each instruction used to read the previous select and write another, so every operation in the branch paid for a select. Two lift rules now drop those selects:
+
+- A per-lane VALU instruction whose EXEC lies within a select's reads that select's written word. Its own write keeps the old word wherever its EXEC is clear.
+- A write whose EXEC contains an earlier select's selects against that select's old word.
+
+The compilers then drop the selects in between, which nothing reads. Both rules apply only within the block the select was made in, and not to cross-lane instructions, whole-quad mode or the tessellation and geometry forms. On an RX 580 at 2560x1440 in Central Yharnam, the lighting pass `8747a367+d92266b9` went from 935 to 685 instructions (selects 273 to 62, VGPRs 68 to 56) and 1.74 to 1.60 ms, and the 720p YEBIS pass `0b0acf50+cbbca5dc` went from 0.66 to 0.43 ms.
+
+An export of a pack made under a varying EXEC no longer decodes the old word when every exported pixel was packed: a pixel outside the export's EXEC is killed at `s_endpgm`, and that EXEC lies within the pack's. Without native f16 arithmetic, that decode cost the alpha-tested light sprites `b28f5a56+765450df` 96 of their 250 instructions.
+
+The rest of the frame went from 17.0 to 16.6 ms of GPU. The light sprites are left out of that figure: their time follows how much smoke is on screen (23 to 45 million fragments a frame between runs), and they are bound by blending, not by their instructions. Replays of 55 captured city draws give the same images with these rules as without them, wherever the replay itself is deterministic. `BBHOST_LIFT_SELECT_CHAINS=0` and `BBHOST_LIFT_EXPORT_PACKS=0` restore the old selects. Both switches are part of the translation's key, so a cache built with one setting is not reused for the other.
 
 | Step | State |
 |---|---|

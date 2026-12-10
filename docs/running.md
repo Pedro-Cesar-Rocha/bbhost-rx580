@@ -756,6 +756,29 @@ flips`). `BBHOST_FLIP_AFTER_GPU=0` completes a flip once the frame is recorded,
 as before: the game could then run several frames ahead of the GPU after a
 loading screen and overwrite what it had not read yet, which could hold the
 GPU for minutes.
+Above 60 and uncapped nothing else holds the game back, and when the GPU is
+the slower side the game's two queued flips let its main loop start each
+frame - and read the pad, the mouse and the keys - two frames before the GPU
+is free for it. A frame there does not start while more than one of the
+game's flips is in flight (the low-latency gate, engine/frame_rate.cpp): the
+main loop waits for the GPU before it reads the input rather than after, so
+a press is a frame newer when its frame is drawn, at the same frame rate - an
+RX 580 at 2560x1440 in Central Yharnam, 49.9 fps against 49.7, the main
+loop's own waits from 14.6 ms a frame to 0.7. Every 1800 frames the log's
+`latency:` line says how many flips were in flight as frames started and how
+long the gate held them. `BBHOST_LOW_LATENCY=<n>` lets n flips be in flight
+(0 starves the GPU: 39.7 fps there), `off` only counts them.
+
+The setup window draws at the display's refresh rate while it is used (the
+pointer, the wheel, keys or a pad within the last two seconds), 60 a second
+when left alone with its animations on, and only on an event with them off;
+it drew 30 a second before, which a 144 or 180 Hz screen showed as a laggy
+menu.
+
+The window's events - the mouse, the keys, a pad - are taken from the system
+as they arrive: the main thread waits for the next one (4 ms at most) instead
+of sleeping 4 ms between looks, which held a press or a mouse move up to 4 ms
+before the game could read it.
 
 ## Upscaling
 

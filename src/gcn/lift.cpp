@@ -428,6 +428,46 @@ private:
         Id exec;
     };
     std::map<Id, MaskedPack> masked_packs;
+    // Select chains (BBHOST_LIFT_SELECT_CHAINS, on unless 0). A VGPR written
+    // under a varying EXEC is select(EXEC, written, old); a divergent if
+    // rewrites its registers again and again, and each instruction in it read
+    // the last select and wrote another - select(e, f(select(e, x, old)),
+    // old) - so every operation of the if paid a select (273 of the 935
+    // instructions of the 1.7 ms pass 8747a367+d92266b9 on an RX 580, 830 of
+    // 2114 in the 720p YEBIS pass 0b0acf50+cbbca5dc). Where `exec` is set the
+    // select holds `value`; where it is clear, `old`. So a per-lane VALU
+    // instruction under an EXEC within `exec` reads `value` (its own write
+    // keeps the old word wherever its EXEC is clear, so what it computes
+    // there is never seen), and a write under an EXEC that contains `exec`
+    // selects against `old` - the selects in between go unread and the
+    // compilers drop them. Only within the block the select was made in, as
+    // packed_pairs, where `value` is defined.
+    struct MaskedSel {
+        Val exec, value, old;
+        std::uint32_t block = 0;
+    };
+    std::map<Id, MaskedSel> masked_sels;
+    bool valu_unmask = false;  // valu_inst: this instruction's VGPR operands may be read through a select
+    std::uint64_t select_chain_reads = 0, select_chain_olds = 0, export_packs_unmasked = 0;
+    static bool lift_select_chains_on() {
+        static const bool on = [] {
+            const char* e = std::getenv("BBHOST_LIFT_SELECT_CHAINS");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+    // What a per-lane VALU instruction reads of `v` (above).
+    Val unmasked(const Val& v) {
+        if (!valu_unmask || v.constant || v.kind == Kind::Lane || masked_sels.empty()) return v;
+        const auto it = masked_sels.find(v.id);
+        if (it == masked_sels.end() || it->second.block != m.blocks()) return v;
+        const auto ex = lanes.find(kKeyExec);
+        if (ex == lanes.end() || ex->second.constant || !implies(ex->second, it->second.exec)) return v;
+        Val r = v;  // the select's flags, the written word
+        r.id = v.kind == Kind::Float ? as_f(it->second.value) : as_u(it->second.value);
+        ++select_chain_reads;
+        return r;
+    }
     bool native_rtz = false;  // as the translator (gcn/half.h native_half_rtz)
     Id t_v2h = 0;
 
@@ -1197,7 +1237,7 @@ private:
     bool holds_lane(int key) const { return lanes.count(key) || (key > 0 && key < 104 && lanes.count(key - 1)); }
 
     Val read(std::uint16_t code, const Inst& in) {
-        if (code >= 256) return value(code);
+        if (code >= 256) return unmasked(value(code));
         if (const int key = scalar_key(code); key >= 0) {
             if (holds_lane(key)) reject(key_name(key) + " holds a lane mask and is read as a word");
             if (poisoned.count(key)) reject(key_name(key) + " is read after an if that left a lane mask in it on one arm only");
@@ -1422,15 +1462,25 @@ private:
             note += " v" + std::to_string(idx) + (v.wave_part ? ":part" : ":select");
             return;
         }
-        const Val old = value(key);
+        Val old = value(key);
         reads = read;
         note_exact_write(key, read, e);
         ++masked_writes;
+        // Over a select made under an EXEC within this one: where this EXEC is
+        // clear so was that one, and the register held that select's old word.
+        if (lift_select_chains_on() && !sym_on() && !old.constant) {
+            if (const auto it = masked_sels.find(old.id);
+                it != masked_sels.end() && it->second.block == m.blocks() && implies(it->second.exec, e)) {
+                old = it->second.old;
+                ++select_chain_olds;
+            }
+        }
         if (v.kind == Kind::Float || old.kind == Kind::Float) {
             reg[key] = flt(fsel(e.id, as_f(v), as_f(old)));
         } else {
             reg[key] = word(m.emit(spv::OpSelect, t_u32, {e.id, as_u(v), as_u(old)}));
         }
+        if (lift_select_chains_on() && !sym_on() && !v.constant) masked_sels[reg[key].id] = {e, v, old, m.blocks()};
         if (sym_on() && sym_holds(v, e)) {  // TessLift, GsLift: the written word's form, where EXEC is set
             reg[key].sym = true;
             reg[key].sym_base = v.sym_base;
@@ -1597,7 +1647,7 @@ private:
             bit.helper_inexact = inst_helper_inexact;
             write_lane(carry_out, band(bit, exec_lane()), mask_within(kExecLo));  // a VALU mask: clear where EXEC is
         };
-        const auto vdst = [&] { return as_f(value(256 + in.dst)); };
+        const auto vdst = [&] { return as_f(unmasked(value(256 + in.dst))); };
         switch (op) {
         case 0: {  // v_cndmask_b32
             const Val bit = mask ? *mask : read_lane(kVccLo);
@@ -2196,6 +2246,20 @@ private:
     }
 
     void valu_inst(const Inst& in) {
+        // Its VGPR operands read through selects (unmasked) when it is a
+        // per-lane operation: not one that reads or writes another lane
+        // (readlane, writelane, readfirstlane, mbcnt), nor one that addresses
+        // registers through M0 (movrel), nor in whole-quad mode, nor where the
+        // affine forms (sym) are tracked.
+        struct UnmaskScope {
+            bool& on;
+            UnmaskScope(bool& f, bool v) : on(f) { on = v; }
+            ~UnmaskScope() { on = false; }
+        };
+        const char* const mn = mnemonic(in);
+        const bool cross = !mn || !std::strncmp(mn, "v_readlane", 10) || !std::strncmp(mn, "v_readfirstlane", 15) ||
+                           !std::strncmp(mn, "v_writelane", 11) || !std::strncmp(mn, "v_movrel", 8) || !std::strncmp(mn, "v_mbcnt", 7);
+        const UnmaskScope unmask(valu_unmask, lift_select_chains_on() && !cross && !wqm.active && !sym_on());
         Mods md;
         const auto unsupported = [&] { reject(std::string("unsupported ") + mnemonic(in)); };
         if (in.enc == Enc::VOP2) {
@@ -4502,12 +4566,13 @@ private:
             reject("export inside a loop");
             return;
         }
-        if (const Val e = exec_lane(); !(e.constant && e.set)) {
+        const Val export_exec = exec_lane();
+        if (!(export_exec.constant && export_exec.set)) {
             if (vertex) {
                 reject("export where EXEC is not known set in a vertex shader, which has no discard");
                 return;
             }
-            export_execs.push_back(e);
+            export_execs.push_back(export_exec);
         }
         if (in.tgt == 9) return;  // null export
         // Pixel shaders export colour targets 0-7; vertex shaders the position
@@ -4544,6 +4609,33 @@ private:
                     // toward zero where the pack was written, the old word decoded elsewhere.
                     const Id w = as_u(src);
                     Id r0, r1, d0, d1;
+                    // Every pixel exported here was packed: one outside this
+                    // export's EXEC is killed at s_endpgm (export_execs), and
+                    // this EXEC is within the pack's. The old word's decode is
+                    // then never seen - in the alpha-tested light pass
+                    // b28f5a56+765450df, ~90 of its 250 instructions on an RX
+                    // 580, which has no f16 arithmetic to decode it with.
+                    // BBHOST_LIFT_EXPORT_PACKS=0: the select as before.
+                    static const bool export_packs = [] {
+                        const char* e = std::getenv("BBHOST_LIFT_EXPORT_PACKS");
+                        return !(e && e[0] == '0');
+                    }();
+                    if (export_packs && !export_exec.constant && implies(export_exec, lane(mp->second.exec))) {
+                        if (device_rtz) {
+                            comps[pair * 2] = mp->second.pair.lo;
+                            comps[pair * 2 + 1] = mp->second.pair.hi;
+                        } else if (native_rtz) {
+                            const Id r = m.emit(spv::OpFConvert, t_v2f,
+                                                {m.emit(spv::OpFConvert, t_v2h, {m.emit(spv::OpCompositeConstruct, t_v2f, {mp->second.pair.lo, mp->second.pair.hi})})});
+                            comps[pair * 2] = m.emit(spv::OpCompositeExtract, t_f32, {r, 0u});
+                            comps[pair * 2 + 1] = m.emit(spv::OpCompositeExtract, t_f32, {r, 1u});
+                        } else {
+                            comps[pair * 2] = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, mp->second.pair.lo);
+                            comps[pair * 2 + 1] = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, mp->second.pair.hi);
+                        }
+                        ++export_packs_unmasked;
+                        continue;
+                    }
                     if (device_rtz) {
                         r0 = mp->second.pair.lo;
                         r1 = mp->second.pair.hi;
@@ -8647,6 +8739,12 @@ private:
                                        "as GCN checks it)"
                                      : std::string()) +
                        "; " + std::to_string(masked_writes) + " VGPR writes under a varying EXEC become selects" +
+                       (select_chain_reads || select_chain_olds
+                            ? " (" + std::to_string(select_chain_reads) + " operands read through one where EXEC is within its, " +
+                                  std::to_string(select_chain_olds) + " selects over one keeping its old word)"
+                            : std::string()) +
+                       (export_packs_unmasked ? "; " + std::to_string(export_packs_unmasked) + " exported packs whose every pixel was packed, no old word decoded"
+                                              : std::string()) +
                        (spill_reuses ? "; " + std::to_string(spill_reuses) + " over a VGPR whose lanes held spilled words, exact only where EXEC "
                                                                               "was set (no read relies on it elsewhere)"
                                      : std::string()));
