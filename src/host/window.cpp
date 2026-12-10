@@ -463,6 +463,41 @@ bool present_own_queue_on() {
     on = (e && e[0] == '1') || vendor != 0x10de ? 1 : 0;
     return on != 0;
 }
+// BBHOST_PRESENT_HOLD_CP (on unless 0): the command processor, having queued
+// a frame's work and its flip, waits for the presenter to queue that frame's
+// copy into the window before it goes on to the next frame's work - when the
+// presenter is busy (the GPU behind), never when it is waiting for a frame.
+// A device with one queue for everything (an RX 580 under AMD's Windows
+// driver: no queue for the presenter, so no copy on a queue of its own) runs
+// the copy behind whatever was submitted before it, and the presenter, busy
+// with the frame before while the GPU was behind, took the flip late: its copy
+// went behind most of the next frame's work, the presenter slept that long on
+// the GPU, and the flips that came meanwhile were dropped - at 2560x1440 in
+// the Hunter's Dream (2026-12-09) the game made 58.6 frames a second and the
+// window showed 49.4 by RTSS (~40 dropped in 300, flip to present
+// 21-28 ms, 1% low 32 fps), while the FPS counter, which counts the game's
+// frames, said 58. Held, the copy goes right after its frame, the presenter
+// shows every frame the GPU makes (57.0 shown of 57-58, none dropped, 1% low
+// 47.3, frame to frame 0.35 ms against 2.74), and the command processor runs
+// at most one frame ahead of the GPU - which keeps the GPU fed (the next
+// frame is queued whole while it draws this one): the game's rate the same.
+// Not with V-Sync's FIFO modes, whose acquire waits for the display, nor where
+// the copy goes on a queue of its own (present_own_queue_on), nor with frame
+// generation. A hold is given up after 100 ms.
+const bool g_present_hold_cp = !present_env_off("BBHOST_PRESENT_HOLD_CP");
+std::atomic<bool> g_present_hold_ok{false};  // the swapchain's present mode and queues allow it (vk_create_swapchain)
+std::mutex g_copy_mu;
+std::condition_variable g_copy_cv;
+std::uint64_t g_copy_done_seq = 0;      // under g_copy_mu: the newest flip whose copy is queued, or that the presenter gave up
+std::uint64_t g_present_taken_seq = 0;  // the presenting thread's: the flip present_take took last
+std::atomic<std::uint64_t> g_hold_waits{0}, g_hold_wait_us{0}, g_hold_timeouts{0};
+void present_copy_done(std::uint64_t seq) {
+    {
+        std::lock_guard<std::mutex> lk(g_copy_mu);
+        if (seq > g_copy_done_seq) g_copy_done_seq = seq;
+    }
+    g_copy_cv.notify_all();
+}
 // BBHOST_PRESENT_SUBMIT=1: before its blit the presenter submits whatever the
 // renderer is recording, as it did on every frame. The frame it shows is
 // normally submitted already (the command processor submits each job before
@@ -717,16 +752,7 @@ bool vk_create_swapchain() {
     VkSwapchainKHR old = g_vk.swapchain;
     VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     sci.surface = g_vk.surface;
-    // One more than the least the surface takes: with FIFO that lets one frame
-    // wait for the display while the next is drawn, and MAILBOX and
-    // FIFO_LATEST_READY need a third - one shown, one waiting, one drawn - to
-    // replace the waiting one rather than block. More only adds frames the
-    // display can fall behind by. BBHOST_SWAPCHAIN_IMAGES=<n> asks for n.
-    std::uint32_t images = caps.minImageCount + 1;
-    if (const char* e = std::getenv("BBHOST_SWAPCHAIN_IMAGES"); e && std::atoi(e) > 0) images = static_cast<std::uint32_t>(std::atoi(e));
-    images = std::max(images, caps.minImageCount);
-    if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
-    sci.minImageCount = images;
+    std::uint32_t images = 0;  // (below, once the present mode is chosen)
     sci.imageFormat = g_vk.format;
     sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     sci.imageExtent = g_vk.extent;
@@ -756,6 +782,25 @@ bool vk_create_swapchain() {
     const ExclusivePolicy policy = exclusive_policy();
     const std::vector<VkPresentModeKHR> modes = surface_present_modes(policy);
     sci.presentMode = choose_present_mode(vsync, modes, why);
+    // One more than the least the surface takes: with FIFO that lets one frame
+    // wait for the display while the next is drawn, and MAILBOX and
+    // FIFO_LATEST_READY need a third - one shown, one waiting, one drawn - to
+    // replace the waiting one rather than block. More only adds frames a FIFO
+    // display can fall behind by. IMMEDIATE takes three as well: AMD's Windows
+    // driver asks for one image at least, and with two in exclusive fullscreen
+    // (Fullscreen, an RX 580 at 2560x1440 and 180 Hz) the acquire waited
+    // 12-19 ms a frame for the display to let go of the other one - the
+    // presenter's turn longer than the game's frame, so the game's frames
+    // were dropped, the shown ones 17 and 33 ms apart (RTSS: 39.7 fps shown
+    // against the game's 58, 11 frames a second over 33 ms). With no queue in
+    // front of the display the third costs only its memory.
+    // BBHOST_SWAPCHAIN_IMAGES=<n> asks for n.
+    images = caps.minImageCount + 1;
+    if (sci.presentMode != VK_PRESENT_MODE_FIFO_KHR && sci.presentMode != VK_PRESENT_MODE_FIFO_RELAXED_KHR) images = std::max(images, 3u);
+    if (const char* e = std::getenv("BBHOST_SWAPCHAIN_IMAGES"); e && std::atoi(e) > 0) images = static_cast<std::uint32_t>(std::atoi(e));
+    images = std::max(images, caps.minImageCount);
+    if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
+    sci.minImageCount = images;
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = old;
 #if defined(_WIN32)
@@ -804,6 +849,10 @@ bool vk_create_swapchain() {
     }
     [[maybe_unused]] const std::string modules_after = host_graphics_modules();
     g_vk.mode = sci.presentMode;
+    g_present_hold_ok.store(g_present_hold_cp && sci.presentMode != VK_PRESENT_MODE_FIFO_KHR &&
+                                sci.presentMode != VK_PRESENT_MODE_FIFO_RELAXED_KHR && !fg &&
+                                !(present_own_queue_on() && g_vk.present_queue && host_gpu_timeline() && host_gpu_present_timeline()),
+                            std::memory_order_relaxed);
     if (old) {
         vkDestroySwapchainKHR(g_vk.device, old, nullptr);
         host_log("present: swapchain %ux%u", g_vk.extent.width, g_vk.extent.height);
@@ -1513,6 +1562,7 @@ bool vk_present() {
         host_gpu_unlock();
         locked = false;
     }
+    present_copy_done(g_present_taken_seq);  // its copy is queued: the command processor goes on (BBHOST_PRESENT_HOLD_CP)
     const auto t_submitted = std::chrono::steady_clock::now();
     // The frame done on the GPU before the present is asked for, on no lock
     // (BBHOST_PRESENT_GPU_WAIT). Bounded: a lost device signals nothing.
@@ -1612,7 +1662,8 @@ bool vk_present() {
         host_log("present: per frame: bb-present CPU %.3f ms; flip to present %.1f ms (max %.1f), %llu of 300 shown on arrival; "
                  "the renderer's recording submitted here %llu, left to the command processor %llu; one pass %llu, blits %llu, clears %llu, "
                  "overlay renderings %llu; overlay drawn %llu, F9 menu %llu; slept %.2f ms on the frame's GPU work, %.2f ms on the "
-                 "acquired image; %llu copied on the presenter's own queue; %s, %zu images",
+                 "acquired image; %llu copied on the presenter's own queue; %s, %zu images; the command processor held for %llu copies "
+                 "(%.2f ms a frame, %llu given up) (BBHOST_PRESENT_HOLD_CP%s)",
                  static_cast<double>(ps.cpu_ns) / 1e6 / n, ps.latency_n ? static_cast<double>(ps.latency_ns) / 1e6 / static_cast<double>(ps.latency_n) : 0.0,
                  static_cast<double>(ps.latency_max_ns) / 1e6, static_cast<unsigned long long>(ps.on_arrival),
                  static_cast<unsigned long long>(ps.submits_forced), static_cast<unsigned long long>(ps.submits_left),
@@ -1620,7 +1671,9 @@ bool vk_present() {
                  static_cast<unsigned long long>(ps.overlay_passes), static_cast<unsigned long long>(ps.overlay_frames),
                  static_cast<unsigned long long>(ps.menu_frames), static_cast<double>(ps.gpu_wait_us) / 1e3 / n,
                  static_cast<double>(ps.acquire_wait_us) / 1e3 / n, static_cast<unsigned long long>(ps.own_queue),
-                 present_mode_name(g_vk.mode), g_vk.images.size());
+                 present_mode_name(g_vk.mode), g_vk.images.size(), static_cast<unsigned long long>(g_hold_waits.exchange(0)),
+                 static_cast<double>(g_hold_wait_us.exchange(0)) / 1e3 / n, static_cast<unsigned long long>(g_hold_timeouts.exchange(0)),
+                 g_present_hold_ok.load(std::memory_order_relaxed) ? "" : ": off for this swapchain");
         ps = PresentStats{};
         wait_us = work_us = flush_us = lock_us = blit_us = submit_us = queue_present_us = 0;
         last = now;
@@ -3185,11 +3238,14 @@ struct PendingPresent {
     std::uint64_t va = 0;
     unsigned w = 0, h = 0;
     PresentFlip flip;
+    std::uint64_t seq = 0;  // host_present's count
 };
 std::mutex g_present_mu;
 std::condition_variable g_present_cv;
 PendingPresent g_present_next;
 bool g_present_quit = false;
+std::uint64_t g_present_seq = 0;  // under g_present_mu: the frames handed over
+bool g_present_idle = true;       // under g_present_mu: the presenter is waiting for a frame
 std::thread g_present_thread;
 
 void present_thread_main() {
@@ -3199,14 +3255,21 @@ void present_thread_main() {
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(g_present_mu);
+            g_present_idle = true;
             g_present_cv.wait(lk, [] { return g_present_quit || g_present_next.has; });
+            g_present_idle = false;
             if (g_present_quit) return;
         }
         // vk_present takes the frame once its waits are over (present_take);
         // one it gave up on before is dropped, as it was when taken first.
         if (!vk_present()) {
-            std::lock_guard<std::mutex> lk(g_present_mu);
-            g_present_next.has = false;
+            std::uint64_t seq = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_present_mu);
+                g_present_next.has = false;
+                seq = g_present_seq;
+            }
+            present_copy_done(seq);  // no copy is coming for it: a held command processor goes on
         }
         // With V-Sync on this returned on the display's vblank: the flip clock
         // uses it to stay in phase with the display.
@@ -3225,6 +3288,7 @@ bool present_take(int& buffer, std::uint64_t& va, unsigned& w, unsigned& h, Pres
     w = g_present_next.w;
     h = g_present_next.h;
     flip = g_present_next.flip;
+    g_present_taken_seq = g_present_next.seq;
     g_present_next.has = false;
     return true;
 }
@@ -3556,19 +3620,45 @@ void host_pad_rumble(std::uint8_t small, std::uint8_t large) {
 void host_present(int buffer_index, std::uint64_t display_va, unsigned display_w, unsigned display_h, const PresentFlip& flip) {
 #if defined(BBHOST_HAVE_SDL3)
     if (g_active) {
-        std::lock_guard<std::mutex> lk(g_present_mu);
-        if (!g_present_thread.joinable()) g_present_thread = std::thread(present_thread_main);
-        if (g_present_next.has && g_present_dropped.fetch_add(1) % 300 == 0 && host_tooling()) {
-            host_log("present: display behind the game; dropped %llu frames so far",
-                     static_cast<unsigned long long>(g_present_dropped.load()));
+        std::uint64_t seq = 0;
+        bool hold = false;
+        {
+            std::lock_guard<std::mutex> lk(g_present_mu);
+            if (!g_present_thread.joinable()) g_present_thread = std::thread(present_thread_main);
+            if (g_present_next.has && g_present_dropped.fetch_add(1) % 300 == 0 && host_tooling()) {
+                host_log("present: display behind the game; dropped %llu frames so far",
+                         static_cast<unsigned long long>(g_present_dropped.load()));
+            }
+            seq = ++g_present_seq;
+            g_present_next = PendingPresent{true, buffer_index, display_va, display_w, display_h, flip, seq};
+            // The presenter busy with the frame before: the GPU is behind, and
+            // this frame's copy is to go in right after its work
+            // (BBHOST_PRESENT_HOLD_CP).
+            hold = flip.hold_cp && !g_present_idle && g_present_hold_ok.load(std::memory_order_relaxed) && !framegen_active();
+            g_present_cv.notify_one();
         }
-        g_present_next = PendingPresent{true, buffer_index, display_va, display_w, display_h, flip};
-        g_present_cv.notify_one();
         {
             // What the pointer's window position scales by.
             std::lock_guard<std::mutex> ml(g_mouse_mu);
             g_display_w = display_w;
             g_display_h = display_h;
+        }
+        if (hold) {
+            const auto t0 = std::chrono::steady_clock::now();
+            bool done = false;
+            {
+                std::unique_lock<std::mutex> lk(g_copy_mu);
+                done = g_copy_cv.wait_for(lk, std::chrono::milliseconds(100), [seq] { return g_copy_done_seq >= seq; });
+            }
+            g_hold_waits.fetch_add(1, std::memory_order_relaxed);
+            g_hold_wait_us.fetch_add(static_cast<std::uint64_t>(
+                                         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                     std::memory_order_relaxed);
+            static std::atomic<int> said{0};
+            if (!done) g_hold_timeouts.fetch_add(1, std::memory_order_relaxed);
+            if (!done && said.fetch_add(1, std::memory_order_relaxed) < 4) {
+                host_log("present: the command processor waited 100 ms for a frame's copy to be queued and went on (BBHOST_PRESENT_HOLD_CP)");
+            }
         }
     }
 #else

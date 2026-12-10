@@ -1305,6 +1305,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
                 p->flip_queue.pop_front();  // drop the oldest rather than stall the CP
             }
             flip.on_arrival = show;
+            flip.hold_cp = show;  // from the command processor after the frame's work: its copy goes in next (host_present)
             p->flip_queue.push_back({buffer, arg, mark, gpu_need, flip, show});
             p->flip_queue.back().recorded_tick = recorded ? g_vcount.load(std::memory_order_relaxed) : 0;
             static std::atomic<bool> said_hold{false};

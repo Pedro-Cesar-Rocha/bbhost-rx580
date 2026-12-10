@@ -2135,6 +2135,7 @@ void rt_written(RtImage& r) {
         flip = f;
         ms = steady_ms();
     }
+    if (r.written_flip != f) r.prev_written_flip = r.written_flip;
     r.written_flip = f;
     r.written_ms = ms;
     r.written_seq = hle_gnm_cp_job_seq();
@@ -11795,6 +11796,61 @@ const bool g_lean_first = [] {
     const char* e = std::getenv("BBHOST_LEAN_FIRST");
     return !(e && e[0] == '0');
 }();
+// BBHOST_FIRST_SIGHT_ASYNC (on unless 0; needs BBHOST_ASYNC_PIPELINES): a
+// pipeline the game draws with for the first time, with BBHOST_LEAN_FIRST no
+// fallback to draw with while its no-fallback variant is built, had that
+// variant compiled in place, on the command processor: on an RX 580 under
+// AMD's Windows driver, which has no pipeline libraries, a whole pipeline is
+// 110-120 ms of the driver's compile, and each new effect, enemy or corner of
+// a map the first time it is drawn froze the game that long (the Hunter's
+// Dream at 2560x1440: two of them in 90 s of walking about, besides the
+// loading screen's). Now a worker builds it, and until it is made the draws
+// that may be left out are - those into targets drawn every frame, which the
+// frame after it is made draws whole again - and the others wait for it,
+// built at once if it is still queued (wait_lean_variant_locked). Under a
+// loading screen it is built in place as before. There (2026-12-09) a start
+// and three minutes built 117 on workers, left 198 draws out meanwhile and
+// waited for none, and no pipeline was built on the command processor.
+const bool g_first_sight_async = [] {
+    const char* e = std::getenv("BBHOST_FIRST_SIGHT_ASYNC");
+    return !(e && e[0] == '0');
+}();
+std::atomic<std::uint64_t> g_first_sight_queued{0}, g_first_sight_skipped{0}, g_first_sight_waited{0}, g_first_sight_wait_us{0};
+
+// Written in the flip before `flip` (whatever this flip has written of it):
+// a target drawn every frame - the G-buffer, the lighting's and the post
+// passes', a dynamic shadow map, the display - not one made once and read
+// for many frames after, which a draw left out would leave wrong.
+bool rt_every_frame(const RtImage& r, std::uint64_t flip) {
+    const std::uint64_t before = r.written_flip == flip ? r.prev_written_flip : r.written_flip;
+    return before && before + 1 >= flip;
+}
+
+// Whether a draw of a pipeline whose first build is on a worker may be left
+// out: no loading screen (where it is built in place, unseen), no stores to
+// memory (a left-out draw's would be missing for good), and every target it
+// writes drawn every frame.
+bool first_sight_skippable(const DrawState& s, const GfxPipeline& pl) {
+    if (loading_screen_now()) return false;
+    if (!pl.vs.meta().store_buffers.empty() || !pl.ps.meta().store_buffers.empty() || pl.vs.meta().untraced_stores ||
+        pl.ps.meta().untraced_stores) {
+        return false;
+    }
+    const std::uint64_t flip = hle_video_flip_count();
+    bool any = false;
+    for (int t = 0; t < 8; ++t) {
+        if (!s.color[t]) continue;
+        if (!rt_every_frame(*s.color[t], flip)) return false;
+        any = true;
+    }
+    // The depth target, where the draw writes its depth or its stencil.
+    if (s.depth && ((s.depth_control & 6u) == 6u || (s.depth_control & 1u))) {
+        if (!rt_every_frame(*s.depth, flip)) return false;
+        any = true;
+    }
+    return any;
+}
+
 struct LeanBuildJob {
     GfxPipeline* base = nullptr;     // the pipeline the variant belongs to
     GfxPipeline* variant = nullptr;  // its entry in g_gfx, reserved by the command processor
@@ -11823,6 +11879,22 @@ struct LeanBuilders {
 std::atomic<bool> g_lean_builds_ready{false};
 std::atomic<std::uint64_t> g_lean_builds_queued{0}, g_lean_builds_done{0};
 
+// A job's build, on a worker or (wait_lean_variant_locked) on the command
+// processor in a worker's stead: from the job's own copies of the programs.
+void run_lean_job(const LeanBuildJob& j) {
+    const bool was_worker = t_pipeline_worker;
+    t_pipeline_worker = true;
+    t_tess_native_programs[0] = j.tess_programs ? &j.tess_ls : nullptr;
+    t_tess_native_programs[1] = j.tess_programs ? &j.tess_hs : nullptr;
+    t_gs_programs[0] = j.gs_programs ? &j.gs_es : nullptr;
+    t_gs_programs[1] = j.gs_programs ? &j.gs_copy : nullptr;
+    build_gfx_pipeline(*j.variant, j.s, j.vs_words, j.fetch_words, j.ps_words, j.vs_name, j.ps_name, j.vs_dims, j.ps_dims, j.vs_modes,
+                       j.ps_modes, true, j.has_vertex_input ? &j.vertex_input : nullptr);
+    t_tess_native_programs[0] = t_tess_native_programs[1] = nullptr;
+    t_gs_programs[0] = t_gs_programs[1] = nullptr;
+    t_pipeline_worker = was_worker;
+}
+
 LeanBuilders& lean_builders() {
     static LeanBuilders* const builders = [] {
         auto* w = new LeanBuilders;  // never destroyed: its threads run until exit
@@ -11840,15 +11912,7 @@ LeanBuilders& lean_builders() {
                         w->jobs.pop_front();
                     }
                     const LeanBuildJob& j = *job;
-                    t_pipeline_worker = true;
-                    t_tess_native_programs[0] = j.tess_programs ? &j.tess_ls : nullptr;
-                    t_tess_native_programs[1] = j.tess_programs ? &j.tess_hs : nullptr;
-                    t_gs_programs[0] = j.gs_programs ? &j.gs_es : nullptr;
-                    t_gs_programs[1] = j.gs_programs ? &j.gs_copy : nullptr;
-                    build_gfx_pipeline(*j.variant, j.s, j.vs_words, j.fetch_words, j.ps_words, j.vs_name, j.ps_name, j.vs_dims, j.ps_dims,
-                                       j.vs_modes, j.ps_modes, true, j.has_vertex_input ? &j.vertex_input : nullptr);
-                    t_tess_native_programs[0] = t_tess_native_programs[1] = nullptr;
-                    t_gs_programs[0] = t_gs_programs[1] = nullptr;
+                    run_lean_job(j);
                     std::lock_guard<std::mutex> lk(w->mu);
                     w->done.emplace_back(j.base, j.variant);
                     g_lean_builds_ready.store(true, std::memory_order_relaxed);
@@ -11952,6 +12016,43 @@ void apply_lean_builds_locked() {
         std::atomic_ref<GfxPipeline*>(base->lean_variant).store(variant, std::memory_order_release);
         std::atomic_ref<bool>(base->lean_building).store(false, std::memory_order_release);
     }
+}
+
+// Under g.mu: a draw that cannot be left out waits for the no-fallback
+// variant a worker is building for `pl` (BBHOST_FIRST_SIGHT_ASYNC), taking
+// the finished builds as they come.
+void wait_lean_variant_locked(GfxPipeline& pl) {
+    const auto t0 = std::chrono::steady_clock::now();
+    // Still in the queue behind other builds: built here, now, as before
+    // BBHOST_FIRST_SIGHT_ASYNC - not after the ones queued ahead of it.
+    LeanBuilders& w = lean_builders();
+    std::unique_ptr<LeanBuildJob> mine;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        for (auto it = w.jobs.begin(); it != w.jobs.end(); ++it) {
+            if ((*it)->base == &pl) {
+                mine = std::move(*it);
+                w.jobs.erase(it);
+                break;
+            }
+        }
+    }
+    if (mine) {
+        run_lean_job(*mine);
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            w.done.emplace_back(mine->base, mine->variant);
+            g_lean_builds_ready.store(true, std::memory_order_relaxed);
+            g_lean_builds_done.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    while (lean_building_of(pl)) {
+        apply_lean_builds_locked();
+        if (!lean_building_of(pl)) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    g_first_sight_waited.fetch_add(1, std::memory_order_relaxed);
+    g_first_sight_wait_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
 }
 
 // Under g.mu: a native hull pipeline (DrawState::tess_native) built by a
@@ -14760,6 +14861,12 @@ void render_report() {
                  "differently %llu (BBHOST_LAYOUT_FROM_LEAN)",
                  static_cast<unsigned long long>(g_fallbacks_deferred.load()), static_cast<unsigned long long>(g_fallbacks_translated.load()),
                  static_cast<unsigned long long>(g_fallback_binding_mismatch.load()));
+    }
+    if (g_first_sight_queued.load()) {
+        host_log("render: first sight of a pipeline built on a worker %llu; draws left out meanwhile %llu, draws that waited for it %llu "
+                 "(%.1f ms) (BBHOST_FIRST_SIGHT_ASYNC)",
+                 static_cast<unsigned long long>(g_first_sight_queued.load()), static_cast<unsigned long long>(g_first_sight_skipped.load()),
+                 static_cast<unsigned long long>(g_first_sight_waited.load()), g_first_sight_wait_us.load() / 1000.0);
     }
     host_log("render: stage translation variants:%s", stage_variant_report().c_str());
     if (g_token_draws_seen.load()) {
@@ -26586,21 +26693,35 @@ static bool draw_impl(const GpuDraw& d) {
     // loads that only fed them. Same bindings, so the sets written above fit.
     GfxPipeline* bind_pl = &pl;
     if (g.cb_lean && any_buffers && all_bound && !pl.tess_native && !pl.gs_native) {  // a native hull or geometry-shader pipeline is its own
+        const bool async_ok = g_async_pipelines && !g_dump_spirv && !g_token_user_data_check;
         if (!lean_of(pl) && !lean_building_of(pl)) {
             if (run_part_stop(kRunStopPipeline)) return false;
             const std::uint64_t lean_key = fnv1a("cb-lean", 7, key);
-            // A worker builds the variant only while a created fallback can draw
-            // meanwhile; otherwise (BBHOST_LEAN_FIRST) it is built here, and the
-            // fallback is never created unless a draw lacks a binding.
-            if (g_async_pipelines && pl.pipeline && !g_dump_spirv && !g_token_user_data_check) {
+            // A worker builds the variant while a created fallback can draw
+            // meanwhile, or (BBHOST_FIRST_SIGHT_ASYNC) while this draw may be
+            // left out; otherwise (BBHOST_LEAN_FIRST) it is built here, and
+            // the fallback is never created unless a draw lacks a binding.
+            const bool first_sight = async_ok && !pl.pipeline && g_first_sight_async && first_sight_skippable(s, pl);
+            if (async_ok && (pl.pipeline || first_sight)) {
                 queue_lean_variant(pl, lean_key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
                                    ps_sampler_modes, vertex_plan);
+                if (first_sight) g_first_sight_queued.fetch_add(1, std::memory_order_relaxed);
             } else {
                 // Published once it is made, for stage 4b's pool (lean_of).
                 GfxPipeline& lean_made = gfx_pipeline(s, lean_key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
                                                       vs_sampler_modes, ps_sampler_modes, true, vertex_plan);
                 std::atomic_ref<GfxPipeline*>(pl.lean_variant).store(&lean_made, std::memory_order_release);
             }
+        }
+        // BBHOST_FIRST_SIGHT_ASYNC: no fallback, and the variant still on a
+        // worker - this draw is left out where it may be, or waits for it.
+        if (!pl.pipeline && !lean_of(pl) && lean_building_of(pl)) {
+            if (run_part_stop(kRunStopPipeline)) return false;
+            if (first_sight_skippable(s, pl)) {
+                g_first_sight_skipped.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            wait_lean_variant_locked(pl);
         }
         if (GfxPipeline* const lean_now = lean_of(pl)) {
             GfxPipeline& lean = *lean_now;

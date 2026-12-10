@@ -57,7 +57,8 @@ window's Shaders tab and press **Compile shaders now**: every shader of the
 game's, the pipelines your earlier sessions drew and those on the list a
 release ships (`pipeline-list.bin`, below), then the first session
 needs no compiling in the background. (The few pipelines a place needs the
-first time you ever visit it are still built then.) The tab shows whether the
+first time you ever visit it are still built then - in the background: what
+they draw shows a few frames late instead of the game stopping for them.) The tab shows whether the
 shader caches are up to date for this bbhost and this driver, and the
 compile's progress, time left and any failures; it can be cancelled, and what
 was compiled is kept. When the caches are missing or out of date - a new
@@ -727,6 +728,24 @@ held every frame two refreshes behind (`BBHOST_PRESENT_ON_ARRIVAL=0` brings that
 back, to compare). Every 300 flips the log's `pacing:` line says how late the
 clock's ticks woke and how long flips took from queued to shown and to
 completed.
+On a GPU with one queue for everything (an RX 580 under AMD's Windows driver)
+the copy of a frame into the window runs behind whatever was sent to the GPU
+before it, so when the GPU is the slower side the command processor waits
+for that copy to be queued before it sends the next frame's work - the copy
+right behind its frame, every frame the game makes shown, the command
+processor at most a frame ahead of the GPU (`BBHOST_PRESENT_HOLD_CP=0` lets
+it run on, to compare: the copy then waited behind the next frame, and
+frames the GPU had drawn were dropped - an RX 580 at 2560x1440 showed 49 a
+second of the game's 58 in Borderless, 40 in Fullscreen, by RTSS). With
+V-Sync off (IMMEDIATE) and Mailbox the window has three images, so the
+presenter never waits for the display to give one back
+(`BBHOST_SWAPCHAIN_IMAGES=<n>` asks for n). The log's `present: per frame`
+line says how many frames were held for and how long, and `present: 300
+frames` how many were dropped.
+To see what the screen gets rather than what the game makes, RivaTuner
+Statistics Server's frame times can be recorded with
+`tools/win/rtss_frametimes.cpp` (its build script is beside it): one line a
+frame, and the mean, the 1% and 0.1% lows and the hitches at the end.
 A flip completes - and what the frame used goes back to the game - only once
 the GPU has rendered that frame: on the console a flip is the GPU reaching it,
 and the game writes the next frames' data over what a completed frame read. A

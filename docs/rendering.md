@@ -168,7 +168,17 @@ about 80). Every pipeline a draw creates is recorded in
 all again on the precompile workers, its optimized link included, so what
 an earlier run has drawn is not compiled again when it comes into view
 (`tools/pipeline_list.py` makes a list of them that names the programs
-instead of holding them). There are two compilers:
+instead of holding them). A pipeline the game draws with for the first time
+and that has nothing to draw with while it is made (no fallback pipeline:
+`BBHOST_LEAN_FIRST`) is built on a worker, not on the command processor:
+under AMD's Windows driver, which has no pipeline libraries, a whole
+pipeline is 110-210 ms of compiling on an RX 580, and each one stopped the
+game that long. Until it is made its draws into targets drawn every frame
+are left out - the effect or the object shows a few frames late - and the
+others wait for it, built at once if it is still queued
+(`BBHOST_FIRST_SIGHT_ASYNC=0`: built in place, the game stopped; under a
+loading screen it is built in place anyway). The exit report's `first sight`
+line counts them. There are two compilers:
 
 - the *translator* (`src/gcn/translate.cpp`) reproduces the GCN program's
   execution faithfully - one invocation per lane, with the execution mask as

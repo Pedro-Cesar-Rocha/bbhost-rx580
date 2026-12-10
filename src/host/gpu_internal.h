@@ -1907,6 +1907,9 @@ struct RtImage {
     // counter for every target): what the clear costs compare to tell whether
     // a draw came between two clears.
     std::uint64_t created_flip = 0, written_flip = 0, written_ms = 0, last_write = 0;
+    // The flip of the last write before written_flip's: a target written in
+    // the flip before the current one is drawn every frame (rt_every_frame).
+    std::uint64_t prev_written_flip = 0;
     // The submission (hle_gnm_cp_job_seq) that last wrote it, and the
     // generation of the GX resource it is the image of (0: none known) - it
     // goes when that resource does (render_retire_generation_locked).
