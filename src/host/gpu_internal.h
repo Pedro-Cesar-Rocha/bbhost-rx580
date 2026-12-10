@@ -2720,6 +2720,16 @@ std::string depth_layouts_report();  // "" when off
 // DrawCmds::marker), NVIDIA's checkpoints in place.
 constexpr unsigned kGpuMarkSubmission = 3;
 void gpu_checkpoint(unsigned kind, std::uint64_t index);
+// BBHOST_GPA (host/gpa_profile.cpp): AMD's GPU Performance API's counters around
+// each render pass BBHOST_GPU_PROFILE=3 times.
+bool gpa_wanted();
+bool gpa_active();
+void gpa_device_extensions(std::vector<const char*>& dext);
+void gpa_device_created(VkInstance instance, VkPhysicalDevice phys, VkDevice device);
+void gpa_pass_begin(VkCommandBuffer cmd, const std::string* name);
+void gpa_pass_end();
+void gpa_cmd_ending(VkCommandBuffer cmd);
+void gpa_world_reached();
 void gpu_checkpoint_cmd(VkCommandBuffer cmd, unsigned kind, std::uint64_t index);
 // AMD's markers are written in what the command processor records now: their
 // window is open (host/gpu_markers.h Window - a loading screen's by default).

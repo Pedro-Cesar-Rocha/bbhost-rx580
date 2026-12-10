@@ -4892,6 +4892,7 @@ bool init_locked() {
             host_log("gpu: bindless asked for, but the device lacks descriptor indexing or push descriptors; off");
         }
     }
+    gpa_device_extensions(dext);  // BBHOST_GPA (host/gpa_profile.cpp)
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
@@ -4903,6 +4904,7 @@ bool init_locked() {
     upscaler_device_done(dr);
     if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
+    if (dr == VK_SUCCESS) gpa_device_created(g.instance, g.phys, g.device);
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
             reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(g.device, "vkCmdPushDescriptorSetKHR"));
@@ -9402,6 +9404,7 @@ void profile_begin_locked(const std::string* name) {
         sl.qreset = true;
     }
     vkCmdWriteTimestamp(g_cmd(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sl.qpool, static_cast<std::uint32_t>(sl.qnames.size() * 2));
+    if (gpa_active()) gpa_pass_begin(g_cmd(), name);
     if (g.profile_stats && !sl.stat_open) {
         vkCmdBeginQuery(g_cmd(), sl.stat_pool, static_cast<std::uint32_t>(sl.qnames.size()), 0);
         sl.stat_open = true;
@@ -9419,6 +9422,7 @@ void profile_end_locked() {
     Gpu::Slot& sl = g.slots[g.slot];
     if (sl.qnames.empty()) return;
     g_in_profiler = true;
+    if (gpa_active()) gpa_pass_end();
     vkCmdWriteTimestamp(g_cmd(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.qpool, static_cast<std::uint32_t>(sl.qnames.size() * 2 - 1));
     if (sl.stat_open) {
         vkCmdEndQuery(g_cmd(), sl.stat_pool, static_cast<std::uint32_t>(sl.qnames.size() - 1));
@@ -9564,6 +9568,7 @@ void submit_locked() {
         g_in_profiler = false;
     }
     gpu_checkpoint(kGpuMarkSubmission, g.flushes * 4 + 2);
+    if (gpa_active()) gpa_cmd_ending(g_cmd());  // BBHOST_GPA: the command list ends with the command buffer
     busy_end_locked(g.slots[g.slot]);
     bump(g_stream_stats.submits);
     // With the stream the recorder ends the command buffer and hands it to
@@ -12633,7 +12638,10 @@ void host_gpu_set_loading(bool loading) {
     gpu::precompile_set_loading(loading);
 }
 
-void host_gpu_world_reached() { gpu::precompile_set_world_reached(); }
+void host_gpu_world_reached() {
+    gpu::precompile_set_world_reached();
+    gpu::gpa_world_reached();  // BBHOST_GPA: its sessions start a while into the world
+}
 void host_gpu_set_compile_session(bool on) {
     gpu::g_compile_session.store(on);
     gpu::hlsl_set_inline(on);
