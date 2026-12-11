@@ -2515,7 +2515,12 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         return nullptr;
     }
     // A depth target in layouts of its own (rt_set_layout_locked) on a driver that wants them.
-    r.managed_layout = depth && g.depth_layouts;
+    // A colour target in layouts of its own (g.color_layouts) is one of a megapixel or more: below it the fast clear
+    // and the compression save less than each transition's barrier drains (a bloom chain's dozens of small targets, at
+    // 2560x1440, took ~0.15 ms a frame of them; measured against all colour targets, three runs each).
+    constexpr std::uint64_t kColorLayoutsMinPixels = 1000000;
+    r.managed_layout = depth ? g.depth_layouts
+                             : g.color_layouts && std::uint64_t{width} * height >= kColorLayoutsMinPixels && !hle_video_is_display_buffer(base);
     r.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (r.managed_layout) g_managed_images[r.image] = base;
     if (!rt_image_memory(r.image, r.memory)) {
@@ -2597,6 +2602,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         // A shader stored a texture of its size here first (a compute clear
         // before the first draw): the target starts with it.
         created.initialised = true;
+        created.layout = VK_IMAGE_LAYOUT_GENERAL;  // (the carry's barriers left it there)
     } else if (refill.fill_last && refill.fill_va <= base && refill.fill_va + refill.fill_bytes >= base + rt_size_bytes(created)) {
         // The old image took the game's clear of this memory and nothing
         // drew since: the clear was meant for this one.
@@ -3604,6 +3610,24 @@ std::unordered_map<std::uint64_t, gcn::TranslateResult> g_paths_cache;  // never
 // every aspect and layer, no pass open - before it. Colour targets and
 // textures stay in GENERAL.
 
+// The layout transitions of one point in the stream (a draw's samples, a pass's attachments) as one barrier: each of
+// its own drains and flushes the GPU again. While one is open, rt_set_layout_locked only notes them; closing it records
+// them. Nothing between may record a command on those images. Under g.mu.
+struct LayoutBatch {
+    static inline LayoutBatch* open = nullptr;
+    std::vector<VkImageMemoryBarrier> barriers;
+    LayoutBatch* const outer = open;
+    LayoutBatch() {
+        if (!outer) open = this;
+    }
+    ~LayoutBatch() {
+        if (outer) return;  // the outer one records them
+        open = nullptr;
+        if (!barriers.empty())
+            rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                                   static_cast<std::uint32_t>(barriers.size()), barriers.data());
+    }
+};
 void rt_set_layout_locked(RtImage& r, VkImageLayout want, bool discard) {
     if (!r.managed_layout || !r.image || r.layout == want) return;
     begin_recording_locked();
@@ -3621,7 +3645,10 @@ void rt_set_layout_locked(RtImage& r, VkImageLayout want, bool discard) {
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = r.image;
     b.subresourceRange = {aspect_of(r), 0, 1, 0, r.layers};
-    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    if (LayoutBatch::open)
+        LayoutBatch::open->barriers.push_back(b);
+    else
+        rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     if (discard) ++g_dl.discarded;
     ++g_dl.to[layout_slot(want)];
     r.layout = want;
@@ -3629,7 +3656,7 @@ void rt_set_layout_locked(RtImage& r, VkImageLayout want, bool discard) {
 }
 
 void rt_image_layout_general_locked(VkImage image) {
-    if (!g.depth_layouts || !image) return;
+    if (!(g.depth_layouts || g.color_layouts) || !image) return;
     const auto it = g_managed_images.find(image);
     if (it == g_managed_images.end()) return;
     const auto rt = g_rts.find(it->second);
@@ -3642,11 +3669,23 @@ void forget_managed_view(VkImageView view) {
 }
 VkImageLayout sampled_view_layout(VkImageView view) {
     if (g_managed_views.empty() || !view) return VK_IMAGE_LAYOUT_GENERAL;
-    return g_managed_views.count(view) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const auto v = g_managed_views.find(view);
+    if (v == g_managed_views.end()) return VK_IMAGE_LAYOUT_GENERAL;
+    const auto rt = g_rts.find(v->second);
+    return rt != g_rts.end() && !rt->second.depth ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 }
 
-void depth_layouts_for_images_locked(const StageImages* stages, int nstages, RtImage* attachment) {
+// A target leaves the layouts of its own for good, in GENERAL, its sampled views made again.
+void rt_demote_locked(RtImage& r) {
+    if (!r.managed_layout) return;
+    rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);
+    r.managed_layout = false;
+    g_managed_images.erase(r.image);
+    invalidate_rt_views(r.base);
+}
+void depth_layouts_for_images_locked(const StageImages* stages, int nstages, RtImage* attachment, RtImage* const* colors) {
     if (g_managed_views.empty()) return;
+    LayoutBatch batch;
     for (int st = 0; st < nstages; ++st) {
         for (const StageImages::Image& im : stages[st].images) {
             if (!im.view) continue;
@@ -3655,26 +3694,26 @@ void depth_layouts_for_images_locked(const StageImages* stages, int nstages, RtI
             const auto rt = g_rts.find(v->second);
             if (rt == g_rts.end() || !rt->second.managed_layout) continue;
             RtImage& r = rt->second;
+            const VkImageLayout ro = r.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bool drawn = &r == attachment;
+            for (int t = 0; colors && t < 8 && !drawn; ++t) drawn = colors[t] == &r;
             // Stage 4b.1b's list mode: the layout at its splice is not this one's - drawn in order.
             if (t_run_draw && t_run_draw->list && run_part_stop(kRunStopOrder)) return;
             // A run part's draw (BBHOST_RUN_COMMIT): a layout to change ends the pass, in order.
-            if ((&r == attachment || r.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) && run_part_stop(kRunStopOrder)) return;
-            if (&r == attachment) {
+            if ((drawn || r.layout != ro) && run_part_stop(kRunStopOrder)) return;
+            if (drawn) {
                 // Sampled by a draw that has it as its depth target - a feedback
                 // loop no place has shown (the census). GENERAL serves both: the
                 // target leaves the managed layouts for good, its views made again.
                 static std::atomic<int> logs{0};
                 if (logs.fetch_add(1) < 8)
-                    host_log("render: depth target 0x%llx sampled by a draw that draws into it: back to GENERAL for good",
-                             static_cast<unsigned long long>(r.base));
-                rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);
-                r.managed_layout = false;
-                g_managed_images.erase(r.image);
-                invalidate_rt_views(r.base);
+                    host_log("render: %s target 0x%llx sampled by a draw that draws into it: back to GENERAL for good",
+                             r.depth ? "depth" : "colour", static_cast<unsigned long long>(r.base));
+                rt_demote_locked(r);
                 ++g_dl.given_up;
                 continue;
             }
-            rt_set_layout_locked(r, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            rt_set_layout_locked(r, ro);
         }
     }
 }
@@ -12695,6 +12734,18 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
             g_barriers_skipped.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (g.color_layouts) {
+        // The attachments' transitions in one barrier, ahead of the clears and views below (which then find nothing to
+        // change). An owed clear of all of an attachment keeps nothing of it.
+        LayoutBatch batch;
+        for (int t = 0; t < 8; ++t) {
+            if (RtImage* r = s.color[t]; r && r->managed_layout)
+                rt_set_layout_locked(*r, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, r->view_clear && r->view_clear_load && r->layers == 1);
+        }
+        if (RtImage* r = s.depth; r && r->managed_layout)
+            rt_set_layout_locked(*r, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                 r->view_clear && r->view_clear_load && r->view_clear_aspects == aspect_of(*r) && r->layers == 1);
+    }
     std::vector<VkRenderingAttachmentInfo> colors;
     VkExtent2D extent{0, 0};
     // Attachment N is CB slot N (fixed_state): a gap below the last bound slot
@@ -12708,12 +12759,18 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
             colors.push_back(VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO});
             continue;
         }
-        ensure_initialised(*s.color[t]);
+        if (s.color[t]->managed_layout) {
+            // Colour layouts: drawn in the attachment layout; an owed clear of all of it keeps nothing.
+            RtImage& r = *s.color[t];
+            rt_set_layout_locked(r, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, r.view_clear && r.view_clear_load && r.layers == 1);
+        } else {
+            ensure_initialised(*s.color[t]);
+        }
         s.color[t]->fill_last = false;  // drawn into: a fill is no longer its last write
         VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         a.imageView = attachment_view(*s.color[t], s.color_layer[t], s.pass_layers);
         if (!a.imageView) a.imageView = attachment_view(*s.color[t], s.color_layer[t]);
-        a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        a.imageLayout = s.color[t]->managed_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (s.color[t]->view_clear && s.color[t]->view_clear_load) {
@@ -14235,7 +14292,7 @@ void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_lay
         v.float32[1] = rgba[1];
         v.float32[2] = bgra ? rgba[0] : rgba[2];
         v.float32[3] = rgba[3];
-        rec().clear_color_image(r.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
+        rec().clear_color_image(r.image, r.managed_layout ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
     }
     if (barrier) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -15365,6 +15422,10 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
     rt_written(dst);
     begin_recording_locked();
     render_end_pass_locked();
+    // Colour layouts: a target the game copies leaves them - the copy would have it decompressed every time, and
+    // what is copied is not what a clear's fast path is for.
+    if (!from_depth) rt_demote_locked(src);
+    rt_demote_locked(dst);
     if (!dst.initialised) {
         image_barrier(g_cmd(), dst.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -16057,9 +16118,13 @@ bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, st
     if (!dst.initialised) {
         begin_recording_locked();
         render_end_pass_locked();
-        image_barrier(g_cmd(), dst.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
-                      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-        dst.initialised = true;
+        if (dst.managed_layout) {
+            rt_set_layout_locked(dst, VK_IMAGE_LAYOUT_GENERAL, true);
+        } else {
+            image_barrier(g_cmd(), dst.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            dst.initialised = true;
+        }
     }
     // The destination is written now, as far as anything that asks is concerned.
     {
@@ -22409,7 +22474,7 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     begin_recording_locked();
     transfer_flush_locked();
     render_end_pass_locked();
-    if (g.depth_layouts) depth_layouts_for_images_locked(&images, 1, nullptr);  // a depth target the LS samples, read-only
+    if (g.depth_layouts || g.color_layouts) depth_layouts_for_images_locked(&images, 1, nullptr);  // a depth target the LS samples, read-only
     gcn::StageParams params{};
     params.l1_table = g.l1.address;
     params.lds_address = t.lds_address;
@@ -25492,6 +25557,7 @@ static bool draw_impl(const GpuDraw& d) {
                     VkBufferImageCopy full{};
                     full.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                     full.imageExtent = {src->width, src->height, 1};
+                    rt_set_layout_locked(*src, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: read back in GENERAL
                     vkCmdCopyImageToBuffer(g_cmd(), src->image, VK_IMAGE_LAYOUT_GENERAL, k.buf.buffer, 1, &full);
                     k.flip = hle_video_flip_count();
                     k.landed_at = g.flushes;
@@ -27141,8 +27207,8 @@ static bool draw_impl(const GpuDraw& d) {
     // Depth layouts: a depth target the draw samples, read-only before its
     // pass begins - after the owed clears above, which take it to the
     // transfer layout.
-    if (g.depth_layouts && !(run && run->list)) {  // (stage 4b.1b: the splice draws one that samples a managed depth view in order)
-        depth_layouts_for_images_locked(stage_images, 2, s.depth);
+    if ((g.depth_layouts || g.color_layouts) && !(run && run->list)) {  // (stage 4b.1b: the splice draws one that samples a managed depth view in order)
+        depth_layouts_for_images_locked(stage_images, 2, s.depth, s.color);
         if (part && run->stop >= 0) return false;
     }
     // BBHOST_PASS_WATCH=<name>[,<name>...]: of each 120 flips, how many drew a
@@ -31083,6 +31149,7 @@ void host_gpu_refill_selftest() {
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {r.width, r.height, 1};
+        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: read back in GENERAL
         vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
         flush_locked();
         const auto* px = static_cast<const std::uint8_t*>(staging.map);
@@ -31551,6 +31618,7 @@ void host_gpu_watch_display(std::uint64_t display_va) {
     begin_recording_locked();
     transfer_flush_locked();
     render_end_pass_locked();
+    rt_set_layout_locked(*rt, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: blitted in GENERAL
     VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     to_src.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -31612,6 +31680,7 @@ void host_gpu_watch_display(std::uint64_t display_va) {
             VkBufferImageCopy full{};
             full.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             full.imageExtent = {src->width, src->height, 1};
+            rt_set_layout_locked(*src, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: read back in GENERAL
             vkCmdCopyImageToBuffer(g_cmd(), src->image, VK_IMAGE_LAYOUT_GENERAL, one.buf.buffer, 1, &full);
             one.filled = true;
             any = true;
@@ -32001,6 +32070,7 @@ bool host_gpu_dump_display(std::uint64_t display_va, const char* path, bool all_
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, r.layers};
         region.imageExtent = {r.width, r.height, 1};
+        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: read back in GENERAL
         vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
         flush_locked();
         for (std::uint32_t l = 0; l < r.layers; ++l) {
@@ -32057,6 +32127,7 @@ bool gpu::rt_float_max_locked(RtImage& r, float* out3) {
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {r.width, r.height, 1};
+    rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: read back in GENERAL
     vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
     flush_locked();
     const auto* px = static_cast<const std::uint8_t*>(staging.map);

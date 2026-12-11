@@ -4650,6 +4650,21 @@ bool init_locked() {
         g.subgroup_min = sc.minSubgroupSize;
         g.subgroup_max = sc.maxSubgroupSize;
         g.subgroup_required_stages = sc.requiredSubgroupSizeStages;
+        {
+            // Colour targets in layouts of their own as well (gpu_internal.h, color_layouts), where measured: AMD's GCN
+            // cards (wave64 only) with the depth targets already in them. An RX 580 at 2560x1440 in Central Yharnam:
+            // 16.37 -> 15.70 ms of GPU a frame, 57.8 -> 59.9 fps, two alternating runs each. BBHOST_COLOR_LAYOUTS=1
+            // uses them on any device that has the depth layouts, =0 nowhere.
+            const char* c = std::getenv("BBHOST_COLOR_LAYOUTS");
+            const bool forced = c && *c;
+            const bool gcn = g.subgroup_min == 64 && g.subgroup_max == 64;
+            g.color_layouts = g.depth_layouts && (forced ? c[0] == '1' : gcn);
+            host_log("gpu: colour targets %s: %s (BBHOST_COLOR_LAYOUTS=%s)",
+                     g.color_layouts ? "in layouts of their own (attachment-optimal drawn, read-only sampled, transfer-dst cleared)"
+                                     : "in GENERAL like every image",
+                     forced ? "BBHOST_COLOR_LAYOUTS set" : gcn ? "a GCN card with depth layouts" : "not a GCN card, where they are not measured yet",
+                     g.color_layouts ? "0 keeps GENERAL" : "1 uses the layouts");
+        }
         // The driver's choice by default: on a Radeon 8060S (AMD's Windows
         // driver, RDNA 3.5) a required 32 made the world's pixel shaders
         // slower - 105 against 118 fps uncapped at a save's spawn, 9.3
@@ -10738,7 +10753,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     render_end_pass_locked();
     view_clears_flush_locked(kVcwDispatch);  // a compute shader may read or write any image: no clear stays owed past it
     copy_versions_flush_locked();  // a compute shader reads memory without looking at them
-    if (g.depth_layouts) depth_layouts_for_images_locked(&stage_images, 1, nullptr);  // the depth targets it samples, read-only
+    if (g.depth_layouts || g.color_layouts) depth_layouts_for_images_locked(&stage_images, 1, nullptr);  // the depth targets it samples, read-only
     stamp.to(kDpFlush);
     // BBHOST_CAPTURE_DISPATCH (draw_capture.h): run everything recorded so
     // far - the counters' starts too - before this dispatch's set exists, so

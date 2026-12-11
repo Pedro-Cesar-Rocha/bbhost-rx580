@@ -2234,6 +2234,9 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
 }  // namespace
 
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow) {
+    // Colour layouts (render.cpp, BBHOST_COLOR_LAYOUTS): everything here reads and writes the game's targets in GENERAL.
+    rt_set_layout_locked(scene, VK_IMAGE_LAYOUT_GENERAL);
+    if (glow) rt_set_layout_locked(const_cast<RtImage&>(*glow), VK_IMAGE_LAYOUT_GENERAL);
     HookFrame hf;
     const bool ran = upscale_locked(scene, depth, jitter_x, jitter_y, glow, hf);
     if (render_hooks_on()) {
@@ -2263,6 +2266,7 @@ bool upscale_pass_hudless_due_locked() { return g_fg_pending != 0; }
 // 40, which an integrated GPU's shared memory felt (0.6 ms in two runs of
 // three). RGBA16F and the blit where it cannot.
 void scene_dither_locked(RtImage& t, std::uint32_t bits) {
+    rt_set_layout_locked(t, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: read and written in GENERAL
     static VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     static VkPipelineLayout layout = VK_NULL_HANDLE;
     static VkPipeline pipeline = VK_NULL_HANDLE;
@@ -2389,6 +2393,7 @@ void scene_dither_locked(RtImage& t, std::uint32_t bits) {
 
 void upscale_pass_hudless_locked(RtImage& display) {  // `display`: the HUD's target
     if (!g_fg_pending) return;
+    rt_set_layout_locked(display, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: copied in GENERAL
     // Four of ours in turn: the presenter may still be blitting the last
     // frames' while this one is copied.
     struct Copy {
@@ -2449,6 +2454,7 @@ bool g_hud_saved = false;  // this frame's picture is kept and not yet put back
 }  // namespace
 
 void hud_hide_save_locked(RtImage& target) {
+    rt_set_layout_locked(target, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: copied in GENERAL
     if (g_hud_copy.image && (g_hud_copy_format != target.format || g_hud_copy_w != target.width || g_hud_copy_h != target.height))
         drop(g_hud_copy);
     if (!g_hud_copy.image) {
@@ -2500,6 +2506,7 @@ void hud_hide_release_locked() {
 }
 
 void hud_hide_restore_locked(RtImage& target) {
+    rt_set_layout_locked(target, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: copied in GENERAL
     const bool saved = g_hud_saved;
     g_hud_saved = false;
     if (!saved || !g_hud_copy.image || g_hud_copy_w != target.width || g_hud_copy_h != target.height ||

@@ -404,6 +404,13 @@ struct Gpu {
     // costs a depth target its compression; BBHOST_DEPTH_LAYOUTS=0/1 decides
     // instead on any device.
     bool depth_layouts = false;
+    // Colour targets in layouts of their own as well (BBHOST_COLOR_LAYOUTS):
+    // drawn in COLOR_ATTACHMENT_OPTIMAL, sampled in SHADER_READ_ONLY_OPTIMAL,
+    // cleared in TRANSFER_DST_OPTIMAL, so the driver's fast clears and
+    // compression stay on. A target the game copies, or reads back, goes back
+    // to GENERAL for good (rt_demote_locked): the decompressions around those
+    // cost more than what the layouts save on it.
+    bool color_layouts = false;
     // shaderFloat16 and shaderInt16 enabled: the host's own shaders may do f16
     // math (the half-precision FSR 1, fsr.cpp).
     bool has_f16_math = false;
@@ -2707,7 +2714,7 @@ VkImageLayout sampled_view_layout(VkImageView view);
 // their read-only layout before its pass begins (a pass open is ended).
 // `attachment`: the draw's own depth target, which a sampled image must not
 // be (it leaves the managed layouts then).
-void depth_layouts_for_images_locked(const StageImages* stages, int nstages, RtImage* attachment);
+void depth_layouts_for_images_locked(const StageImages* stages, int nstages, RtImage* attachment, RtImage* const* colors = nullptr);
 std::string depth_layouts_report();  // "" when off
 // Marks where the GPU is: on a device loss the driver reports the last
 // checkpoint each queue stage reached, which names the draw that faulted.

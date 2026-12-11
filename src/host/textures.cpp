@@ -2791,6 +2791,7 @@ VkImageView rt_copied_view(RtImage& rt, const std::uint32_t* w, std::uint32_t wi
     }();
     DrawCmds* open = packets ? draw_packet_early_locked() : nullptr;
     render_end_pass_locked();
+    rt_set_layout_locked(rt, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: copied in GENERAL
     const bool initialised = reg.img.initialised;
     reg.img.initialised = true;
     if (open && open->copy_region(rt.image, reg.img.image, width, height, initialised)) {
@@ -3034,6 +3035,7 @@ VkImageView rt_mip_chain_view(RtImage& rt, const std::uint32_t* w, std::uint32_t
     }
     begin_recording_locked();
     render_end_pass_locked();
+    for (RtImage* f : found) rt_set_layout_locked(*f, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: copied in GENERAL
     std::vector<VkImageMemoryBarrier> pre;
     for (RtImage* f : found) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -5421,6 +5423,7 @@ int textures_copy_resource_locked(std::uint64_t src, std::uint64_t src_gen, std:
     }
     begin_recording_locked();
     render_end_pass_locked();
+    if (to_rt && to_rt->managed_layout) rt_set_layout_locked(*to_rt, VK_IMAGE_LAYOUT_GENERAL, !to_rt->initialised);  // colour layouts
     if (to_rt && !to_rt->initialised && render_layout_fixes()) {
         // A target nothing has made GENERAL yet (BBHOST_RT_ZERO=0, or grown
         // from one that held nothing): all of it, before the copy uses it in
