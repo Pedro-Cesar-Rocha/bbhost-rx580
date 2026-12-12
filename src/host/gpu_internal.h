@@ -162,7 +162,7 @@ constexpr std::uint32_t kMaxImages = 32;
 // window), so the ring is a symptom of a heavy frame, not its cost. Raising it
 // doubles the descriptor pools as well; do not without a measurement.
 constexpr std::uint32_t kMaxQueued = 2048;    // dispatches + draws per flush
-constexpr std::uint32_t kParamsStride = 768;  // bytes per StageParams slot in the ring (592 bytes, a multiple of 256)
+constexpr std::uint32_t kParamsStride = 1024;  // bytes per StageParams slot in the ring (784 bytes, a multiple of 256)
 constexpr std::uint32_t kStageSlots = 2;      // VS + PS descriptor sets per draw
 // Command buffers in flight, at most (BBHOST_GPU_SLOTS picks fewer, Gpu::slot_count).
 // The command processor submits after every game command buffer - about 11 a
@@ -2012,6 +2012,9 @@ bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, flo
 void upscale_pass_reset_locked();
 // Whether the frame's motion is taken: an upscaler running, or frame generation.
 bool upscale_motion_on();
+// Checkerboard rendering (host/drs_viewport.h): this frame's move of the
+// camera's draws across, in scene pixels.
+float upscale_checkerboard_shift();
 // Whether the game's velocity pass is given last frame's matrices (render.cpp
 // velo_previous_locked: rebuilt motion vectors), so a mesh's texel holds its
 // whole motion rather than its bones' alone: the matrices kept, and given

@@ -1,0 +1,146 @@
+#version 460
+// Checkerboard rendering's rebuild (host/upscale_pass.cpp record_checkerboard,
+// host/drs_viewport.h): the 3D was drawn at half its columns - this frame's
+// every other column of the picture, the camera's draws moved half a column
+// (render.cpp) so that the scene's column i holds the picture's column
+// 2i + phase - and here the whole picture is made again at the part's own
+// grid (grid.xy: its width and height), each pixel of the other columns from
+// the last picture (history) where its surface was a frame ago, by the
+// motion of the camera and the characters (motion_at.glsl, as TAA's), held
+// to the colours of this frame's columns either side; where the history is
+// not that surface (its distance differs: it came out from behind something)
+// or there is none, the two neighbours' mean. This frame's own columns are
+// kept as drawn.
+//
+// The picture goes into `picture` (alpha the scene's), and with the view
+// distance in alpha into the next frame's history, both at the grid's size
+// from their top left.
+//
+// Compiled offline (tools/build_shaders.sh) into checkerboard_resolve.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D scene;      // this frame's half: column i of the part, (grid.x / 2) x grid.y
+layout(set = 0, binding = 1) uniform texture2D history;    // the last picture, hist.xy of it from the top left; alpha its view distance
+layout(set = 0, binding = 2) uniform texture2D velo_map;   // the game's velocity map (velo_size.z == 0: none)
+layout(set = 0, binding = 3) uniform texture2D depth_plane;  // this frame's depth, as the scene
+layout(set = 0, binding = 4) uniform sampler any_sampler;  // linear, clamped
+layout(set = 0, binding = 5) uniform writeonly image2D picture;
+layout(set = 0, binding = 6) uniform writeonly image2D next_history;
+layout(set = 0, binding = 7) uniform texture2D cap_map;    // the characters' capture, drawn as the depth (parts.zw)
+
+// The constants in a uniform block: more than the 128 bytes of push
+// constants an RX 580 has.
+layout(set = 0, binding = 8, std140) uniform Params {
+    vec4 now_proj;
+    vec4 now_r0, now_r1, now_r2;
+    vec4 prev_proj;  // the last camera's tangents (x <= 0: none), then the grid's size
+    vec4 prev_r0, prev_r1, prev_r2;
+    vec4 velo_k;
+    vec4 velo_size;
+    ivec4 grid;  // the part's width and height, the phase (0, 1: the columns drawn), 1: no history
+    vec4 hist;   // the history's grid (its width and height), its image's size
+    vec4 parts;  // the velocity map's part (1: whole), the capture's size in its texels (the depth's)
+};
+
+#define MOTION_SAMPLER any_sampler
+#define MOTION_CAP_XY(xy, uv) ivec2((uv) * parts.zw)
+#define MOTION_VELO_UV(uv) ((uv) * parts.xy)
+#define MOTION_PREV_Z
+#include "motion_at.glsl"
+
+float view_distance(const float raw) { return now_proj.w / (raw - now_proj.z); }
+
+// The history at `pos` (its pixels) by 5-tap Catmull-Rom (taa_resolve.comp's),
+// each tap kept inside its grid: a bilinear read, taken again frame after
+// frame under the camera's slightest motion, would blur the picture a little
+// more each time. Its view distance the nearest pixel's.
+vec4 history_at(const vec2 pos) {
+    const vec2 tc1 = floor(pos - 0.5) + 0.5;
+    const vec2 f = pos - tc1;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2;
+    const vec2 lo = vec2(0.5), hi = hist.xy - 0.5;
+    const vec2 tc12 = clamp(tc1 + w2 / w12, lo, hi) / hist.zw, tc0 = clamp(tc1 - 1.0, lo, hi) / hist.zw, tc3 = clamp(tc1 + 2.0, lo, hi) / hist.zw;
+    const float a = w12.x * w0.y, b = w0.x * w12.y, c = w12.x * w12.y, d = w3.x * w12.y, e = w12.x * w3.y;
+    const vec3 r = textureLod(sampler2D(history, any_sampler), vec2(tc12.x, tc0.y), 0.0).rgb * a +
+                   textureLod(sampler2D(history, any_sampler), vec2(tc0.x, tc12.y), 0.0).rgb * b +
+                   textureLod(sampler2D(history, any_sampler), vec2(tc12.x, tc12.y), 0.0).rgb * c +
+                   textureLod(sampler2D(history, any_sampler), vec2(tc3.x, tc12.y), 0.0).rgb * d +
+                   textureLod(sampler2D(history, any_sampler), vec2(tc12.x, tc3.y), 0.0).rgb * e;
+    const float dist = texelFetch(sampler2D(history, any_sampler), ivec2(clamp(pos, lo, hi)), 0).a;
+    return vec4(max(r / max(a + b + c + d + e, 1e-6), vec3(0.0)), dist);
+}
+bool surface(const float d) { return d > 0.0 && d < 100000.0; }
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= grid.x || p.y >= grid.y) return;
+    const int half_w = grid.x / 2;
+    const int phase = grid.z;
+    if ((p.x & 1) == phase) {
+        // This frame's own column.
+        const ivec2 t = ivec2(min(p.x >> 1, half_w - 1), p.y);
+        const vec4 c = texelFetch(sampler2D(scene, any_sampler), t, 0);
+        const float d = view_distance(texelFetch(sampler2D(depth_plane, any_sampler), t, 0).r);
+        imageStore(picture, p, c);
+        imageStore(next_history, p, vec4(c.rgb, surface(d) ? d : 0.0));
+        return;
+    }
+    // A column of the other half: its neighbours either side are this frame's.
+    const int xl = p.x > 0 ? p.x - 1 : p.x + 1;
+    const int xr = p.x + 1 < grid.x ? p.x + 1 : p.x - 1;
+    const int il = clamp(xl >> 1, 0, half_w - 1), ir = clamp(xr >> 1, 0, half_w - 1);
+    const int yu = max(p.y - 1, 0), yd = min(p.y + 1, grid.y - 1);
+    const vec4 cl = texelFetch(sampler2D(scene, any_sampler), ivec2(il, p.y), 0);
+    const vec4 cr = texelFetch(sampler2D(scene, any_sampler), ivec2(ir, p.y), 0);
+    vec3 lo = min(cl.rgb, cr.rgb), hi = max(cl.rgb, cr.rgb);
+    for (int k = 0; k < 4; ++k) {
+        const vec3 n = texelFetch(sampler2D(scene, any_sampler), ivec2(k < 2 ? il : ir, (k & 1) == 0 ? yu : yd), 0).rgb;
+        lo = min(lo, n);
+        hi = max(hi, n);
+    }
+    const vec4 mean = 0.5 * (cl + cr);
+    // The nearer neighbour's depth, for the motion: an edge's foreground
+    // carries its own motion over the column between.
+    const float rl = texelFetch(sampler2D(depth_plane, any_sampler), ivec2(il, p.y), 0).r;
+    const float rr = texelFetch(sampler2D(depth_plane, any_sampler), ivec2(ir, p.y), 0).r;
+    const float dl = view_distance(rl), dr = view_distance(rr);
+    const bool left = surface(dl) && (!surface(dr) || dl <= dr);
+    const float raw = left ? rl : rr;
+    const float d = left ? dl : dr;
+    vec3 rgb = mean.rgb;
+    if ((grid.w & 1) == 0) {
+        const vec2 mv = motion_at(p, raw);
+        const vec2 uv = (vec2(p) + 0.5) / vec2(grid.xy);
+        const vec2 prev_uv = uv + mv / vec2(grid.xy);
+        if (all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)))) {
+            const vec4 h = history_at(prev_uv * hist.xy);
+            if (!any(isnan(h)) && !any(isinf(h))) {
+                // The same surface a frame ago: its distance then where the
+                // history holds one (the sky's and a cleared pixel's 0 pass) -
+                // either neighbour's, moved by the camera as the nearer's was
+                // (a leaf's column between a leaf and the wall behind it is
+                // one or the other).
+                const float was = motion_prev_z;
+                const float other = (left ? dr : dl) + (was - d);
+                const bool same = h.a <= 0.0 || was <= 0.0 || abs(h.a - was) <= was * 0.05 + 0.1 ||
+                                  (surface(left ? dr : dl) && abs(h.a - other) <= other * 0.05 + 0.1);
+                // The same surface still (under a quarter of a pixel's
+                // motion): the history as it is - its detail is this
+                // column's own, drawn a frame ago. Moving: held to this
+                // frame's neighbours (what changed with the motion - light,
+                // a particle - follows them), with room for what the two
+                // columns either side miss (a thin line) while it is slow.
+                const float speed = length(mv);
+                const float still = clamp(1.0 - speed * 0.5, 0.0, 1.0);
+                const vec3 room = (hi - lo) * (0.5 * still) + 0.02 * hi;
+                rgb = !same ? mean.rgb : speed < 0.25 ? h.rgb : clamp(h.rgb, lo - room, hi + room);
+            }
+        }
+    }
+    imageStore(picture, p, vec4(rgb, mean.a));
+    imageStore(next_history, p, vec4(rgb, surface(d) ? d : 0.0));
+}

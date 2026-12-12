@@ -26017,7 +26017,7 @@ static bool draw_impl(const GpuDraw& d) {
     bool camera_draw = false;  // its vertex stage reads the camera's view block (the upscaler's jitter)
     // Dynamic resolution within the targets (host/drs_viewport.h): the part of
     // the scene's targets this draw draws into.
-    float drs_scale = 1.0f;
+    DrsPart drs_scale;
     if (drs_viewport_on()) {
         std::uint64_t bases[9] = {};
         std::uint32_t ws[9] = {}, hs[9] = {};
@@ -27480,6 +27480,16 @@ static bool draw_impl(const GpuDraw& d) {
                                                          u.glow ? find_render_target(u.glow) : nullptr);
                 u.done_write = scene->last_write;
                 if (ran) u.ran_flip = hle_video_flip_count() + 1;
+                // Checkerboard rendering's rebuild made the scene's part whole
+                // across (host/drs_viewport.h): this draw - the first to read
+                // it - had its pixel stage's parts filled before; again now.
+                if (ran && drs_viewport_checkerboard()) {
+                    gcn::StageParams again = stage_params[1];
+                    std::memset(again.drs, 0, sizeof(again.drs));
+                    drs_viewport_fill_params(again, pl.ps.meta(), stage_images[1], drs_scale, false);
+                    stage_params[1] = again;
+                    rewrite_params_slot_locked(again, ubi[1]);
+                }
                 ++u.frame;
                 // The jitter's phases follow the ratio of the output to the
                 // render size (render scale), 1:1 otherwise.
@@ -27910,11 +27920,11 @@ static bool draw_impl(const GpuDraw& d) {
         vp.y *= occ_sy;
         vp.height *= occ_sy;
     }
-    if (drs_scale != 1.0f) {  // into the scene targets' part (host/drs_viewport.h)
-        vp.x *= drs_scale;
-        vp.width *= drs_scale;
-        vp.y *= drs_scale;
-        vp.height *= drs_scale;
+    if (!drs_scale.whole()) {  // into the scene targets' part (host/drs_viewport.h)
+        vp.x *= drs_scale.x;
+        vp.width *= drs_scale.x;
+        vp.y *= drs_scale.y;
+        vp.height *= drs_scale.y;
     }
     // A reversed range (zscale < 0) stays reversed: Vulkan only requires
     // both ends inside [0, 1].
@@ -27928,6 +27938,13 @@ static bool draw_impl(const GpuDraw& d) {
         vp.x += upscale_jitter_sign() * g_upscale.jx;
         vp.y += upscale_jitter_sign() * g_upscale.jy;
         g_upscale.jittered = true;
+    }
+    // Checkerboard rendering (host/drs_viewport.h): the camera's draws into the
+    // scene's half-width part moved onto this frame's columns of the picture.
+    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && drs_scale.x < drs_scale.y &&
+        drs_viewport_checkerboard()) {
+        vp.x += upscale_checkerboard_shift();
+        drs_viewport_note_shift();
     }
     // The G-buffer's viewport, the jitter in it: the characters' capture
     // draws their motion through it (upscale_pass.cpp).
@@ -27964,10 +27981,13 @@ static bool draw_impl(const GpuDraw& d) {
         sc.extent.width = static_cast<std::uint32_t>(std::ceil(static_cast<float>(sc.extent.width) * occ_sx));
         sc.extent.height = static_cast<std::uint32_t>(std::ceil(static_cast<float>(sc.extent.height) * occ_sy));
     }
-    if (drs_scale != 1.0f) {
-        const float x0 = std::floor(static_cast<float>(sc.offset.x) * drs_scale), y0 = std::floor(static_cast<float>(sc.offset.y) * drs_scale);
-        const float x1 = std::ceil(static_cast<float>(sc.offset.x + static_cast<std::int64_t>(sc.extent.width)) * drs_scale);
-        const float y1 = std::ceil(static_cast<float>(sc.offset.y + static_cast<std::int64_t>(sc.extent.height)) * drs_scale);
+    if (!drs_scale.whole()) {
+        // A product within a thousandth of a whole pixel is that pixel (the scale is k / gcd of the scene's sides).
+        const auto lo = [&](float v, float f) { const float r = v * f, n = std::round(r); return std::fabs(r - n) < 1e-3f ? n : std::floor(r); };
+        const auto hi = [&](float v, float f) { const float r = v * f, n = std::round(r); return std::fabs(r - n) < 1e-3f ? n : std::ceil(r); };
+        const float x0 = lo(static_cast<float>(sc.offset.x), drs_scale.x), y0 = lo(static_cast<float>(sc.offset.y), drs_scale.y);
+        const float x1 = hi(static_cast<float>(sc.offset.x + static_cast<std::int64_t>(sc.extent.width)), drs_scale.x);
+        const float y1 = hi(static_cast<float>(sc.offset.y + static_cast<std::int64_t>(sc.extent.height)), drs_scale.y);
         sc.offset.x = static_cast<std::int32_t>(x0);
         sc.offset.y = static_cast<std::int32_t>(y0);
         sc.extent.width = static_cast<std::uint32_t>(std::max(0.0f, x1 - x0));

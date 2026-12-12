@@ -21,6 +21,7 @@ const bool g_on = [] {
 
 std::atomic<std::uint32_t> g_want_bits{0x3f800000u};  // the controller's scale (float bits)
 std::atomic<std::uint32_t> g_now_bits{0x3f800000u};   // latched at a frame's end in command order
+std::atomic<bool> g_want_cb{false}, g_now_cb{false};   // the columns halved (checkerboard rendering), the same way
 std::atomic<std::uint32_t> g_scene_w{0}, g_scene_h{0};
 std::atomic<std::uint64_t> g_heap_lo{0}, g_heap_hi{0};
 
@@ -40,24 +41,36 @@ std::uint32_t to_bits(float f) {
 constexpr int kParts = 64;
 struct Part {
     std::atomic<std::uint64_t> base{0};
-    std::atomic<std::uint32_t> bits{0};
+    std::atomic<std::uint64_t> bits{0};  // across (low word) and down, float bits
 };
+std::uint64_t part_bits(DrsPart p) { return static_cast<std::uint64_t>(to_bits(p.x)) | static_cast<std::uint64_t>(to_bits(p.y)) << 32; }
+DrsPart part_of(std::uint64_t b) { return {from_bits(static_cast<std::uint32_t>(b)), from_bits(static_cast<std::uint32_t>(b >> 32))}; }
 Part g_parts[kParts];
 
-std::atomic<std::uint64_t> g_scaled_draws{0}, g_mixed_draws{0}, g_scaled_reads{0}, g_scaled_stores{0};
+std::atomic<std::uint64_t> g_scaled_draws{0}, g_mixed_draws{0}, g_scaled_reads{0}, g_scaled_stores{0}, g_shifted_draws{0};
 
 }  // namespace
 
 bool drs_viewport_on() { return g_on; }
 
-void drs_viewport_set_scale(float s) {
+void drs_viewport_note_shift() { g_shifted_draws.fetch_add(1, std::memory_order_relaxed); }
+
+void drs_viewport_set_scale(float s, bool checkerboard) {
     s = std::clamp(s, 0.25f, 1.0f);
     g_want_bits.store(to_bits(s), std::memory_order_relaxed);
+    g_want_cb.store(checkerboard, std::memory_order_relaxed);
 }
 
-void drs_viewport_frame_end() { g_now_bits.store(g_want_bits.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+void drs_viewport_frame_end() {
+    g_now_bits.store(g_want_bits.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_now_cb.store(g_want_cb.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
 
 float drs_viewport_scale() { return g_on ? from_bits(g_now_bits.load(std::memory_order_relaxed)) : 1.0f; }
+
+bool drs_viewport_checkerboard() { return g_on && g_now_cb.load(std::memory_order_relaxed); }
+
+float drs_viewport_scale_x() { return drs_viewport_scale() * (drs_viewport_checkerboard() ? 0.5f : 1.0f); }
 
 void drs_viewport_scene_size(std::uint32_t w, std::uint32_t h) {
     g_scene_w.store(w, std::memory_order_relaxed);
@@ -77,27 +90,27 @@ bool drs_viewport_scene_image(std::uint64_t base, std::uint32_t w, std::uint32_t
     return !hle_video_is_display_buffer(base);
 }
 
-float drs_viewport_part(std::uint64_t base) {
-    if (!base) return 1.0f;
+DrsPart drs_viewport_part(std::uint64_t base) {
+    if (!base) return {};
     for (Part& p : g_parts) {
         if (p.base.load(std::memory_order_relaxed) == base) {
-            const std::uint32_t b = p.bits.load(std::memory_order_relaxed);
-            return b ? from_bits(b) : 1.0f;
+            const std::uint64_t b = p.bits.load(std::memory_order_relaxed);
+            return b ? part_of(b) : DrsPart{};
         }
     }
-    return 1.0f;
+    return {};
 }
 
-void drs_viewport_wrote(std::uint64_t base, float part) {
+void drs_viewport_wrote(std::uint64_t base, DrsPart part) {
     if (!base) return;
-    const std::uint32_t bits = to_bits(part);
+    const std::uint64_t bits = part_bits(part);
     for (Part& p : g_parts) {
         if (p.base.load(std::memory_order_relaxed) == base) {
             p.bits.store(bits, std::memory_order_relaxed);
             return;
         }
     }
-    if (part >= 1.0f) return;  // the whole image: as one never seen
+    if (part.whole()) return;  // the whole image: as one never seen
     for (Part& p : g_parts) {
         std::uint64_t none = 0;
         if (p.base.compare_exchange_strong(none, base, std::memory_order_relaxed)) {
@@ -110,19 +123,19 @@ void drs_viewport_wrote(std::uint64_t base, float part) {
                                                                    static_cast<unsigned long long>(base));
 }
 
-float drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t* ws, const std::uint32_t* hs, int n) {
-    const float s = drs_viewport_scale();
-    if (!g_on) return 1.0f;
+DrsPart drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t* ws, const std::uint32_t* hs, int n) {
+    if (!g_on) return {};
+    const DrsPart s{drs_viewport_scale_x(), drs_viewport_scale()};
     int scene = 0, any = 0;
     for (int k = 0; k < n; ++k) {
         if (!bases[k]) continue;
         ++any;
         scene += drs_viewport_scene_image(bases[k], ws[k], hs[k]) ? 1 : 0;
     }
-    if (!scene) return 1.0f;
-    const float d = scene == any ? s : 1.0f;
+    if (!scene) return {};
+    const DrsPart d = scene == any ? s : DrsPart{};
     if (scene != any) g_mixed_draws.fetch_add(1, std::memory_order_relaxed);
-    if (d < 1.0f) g_scaled_draws.fetch_add(1, std::memory_order_relaxed);
+    if (!d.whole()) g_scaled_draws.fetch_add(1, std::memory_order_relaxed);
     for (int k = 0; k < n; ++k) {
         if (bases[k] && drs_viewport_scene_image(bases[k], ws[k], hs[k])) drs_viewport_wrote(bases[k], d);
     }
@@ -131,14 +144,15 @@ float drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t* w
 
 namespace gpu {
 
-void drs_viewport_fill_params(gcn::StageParams& params, const gcn::TranslateResult& meta, const StageImages& images, float frag_scale,
+void drs_viewport_fill_params(gcn::StageParams& params, const gcn::TranslateResult& meta, const StageImages& images, DrsPart frag_scale,
                               bool compute) {
     if (!g_on) return;
-    params.drs[gcn::kDrsFragInv] = to_bits(frag_scale > 0.0f ? 1.0f / frag_scale : 1.0f);
-    const float now = drs_viewport_scale();
+    params.drs[gcn::kDrsFragInv] = to_bits(frag_scale.x > 0.0f ? 1.0f / frag_scale.x : 1.0f);
+    params.drs[gcn::kDrsFragInvY] = to_bits(frag_scale.y > 0.0f ? 1.0f / frag_scale.y : 1.0f);
+    const DrsPart now{drs_viewport_scale_x(), drs_viewport_scale()};
     for (std::size_t k = 0; k < meta.images.size() && k < 16 && k < images.images.size(); ++k) {
         const StageImages::Image& im = images.images[k];
-        float part = 1.0f;
+        DrsPart part;
         if (im.resolved && im.w[0] != 0xffffffffu) {
             const std::uint64_t base = im.base ? im.base : tsharp_base(im.w);
             const std::uint32_t w = (im.w[2] & 0x3fff) + 1, h = ((im.w[2] >> 14) & 0x3fff) + 1;
@@ -146,31 +160,38 @@ void drs_viewport_fill_params(gcn::StageParams& params, const gcn::TranslateResu
                 if (drs_viewport_scene_image(base, w, h)) {
                     part = now;  // a compute pass writes the scene image: into this frame's part
                     drs_viewport_wrote(base, part);
-                    if (part < 1.0f) g_scaled_stores.fetch_add(1, std::memory_order_relaxed);
+                    if (!part.whole()) g_scaled_stores.fetch_add(1, std::memory_order_relaxed);
                 }
             } else {
                 // Any image whose picture is in part - a scene image, or a copy of one wherever it lives - read
                 // at its whole size (a view of a level below, or another shape, reads it as it is).
                 part = drs_viewport_part(base);
-                if (part < 1.0f) {
+                if (!part.whole()) {
                     if (w == g_scene_w.load(std::memory_order_relaxed) && h == g_scene_h.load(std::memory_order_relaxed))
                         g_scaled_reads.fetch_add(1, std::memory_order_relaxed);
                     else
-                        part = 1.0f;
+                        part = {};
                 }
             }
         }
-        params.drs[gcn::kDrsImage + k] = to_bits(part);
+        params.drs[gcn::kDrsImage + k] = to_bits(part.x);
+        params.drs[gcn::kDrsImageY + k] = to_bits(part.y);
+        if (!part.whole()) {  // half a texel inside the part's right and bottom edges
+            const std::uint32_t w = (im.w[2] & 0x3fff) + 1, h = ((im.w[2] >> 14) & 0x3fff) + 1;
+            params.drs[gcn::kDrsEdgeX + k] = to_bits(part.x - 0.5f / static_cast<float>(w));
+            params.drs[gcn::kDrsEdgeY + k] = to_bits(part.y - 0.5f / static_cast<float>(h));
+        }
     }
 }
 
 }  // namespace gpu
 
 std::string drs_viewport_report() {
-    char b[200];
-    std::snprintf(b, sizeof(b), "drs: scale %.3f; draws in part %llu, mixed (drawn whole) %llu; reads of a part %llu, compute stores into one %llu",
-                  static_cast<double>(drs_viewport_scale()), static_cast<unsigned long long>(g_scaled_draws.exchange(0)),
+    char b[260];
+    std::snprintf(b, sizeof(b), "drs: scale %.3f%s; draws in part %llu, mixed (drawn whole) %llu; reads of a part %llu, compute stores into one %llu, moved onto the columns %llu",
+                  static_cast<double>(drs_viewport_scale()), drs_viewport_checkerboard() ? " checkerboard" : "",
+                  static_cast<unsigned long long>(g_scaled_draws.exchange(0)),
                   static_cast<unsigned long long>(g_mixed_draws.exchange(0)), static_cast<unsigned long long>(g_scaled_reads.exchange(0)),
-                  static_cast<unsigned long long>(g_scaled_stores.exchange(0)));
+                  static_cast<unsigned long long>(g_scaled_stores.exchange(0)), static_cast<unsigned long long>(g_shifted_draws.exchange(0)));
     return b;
 }

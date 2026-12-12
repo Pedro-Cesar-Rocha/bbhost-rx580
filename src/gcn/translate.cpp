@@ -77,7 +77,7 @@ std::string translation_switches() {
     };
     std::string s = std::string("offsets=") + (runtime_sample_offsets() ? "1" : "0") + ";half_rtz=" + (native_half_rtz() ? "1" : "0") +
                     ";export_rtz=" + (export_rtz_on() ? "1" : "0") + ";export_device_rtz=" + (device_export_rtz() ? "1" : "0") + ";legacy_mul=" +(legacy_mul_plain() ? "plain" : legacy_mul_min_form() ? "min" : "select") + ";" +
-                    (viewport_drs() ? "viewport_drs=1;" : "");
+                    (viewport_drs() ? "viewport_drs=10;" : "");
     for (const char* name : {"BBHOST_DST_SEL_BRANCH", "BBHOST_LOOP_BLOCKS", "BBHOST_LOOP_REACH", "BBHOST_SPILL_CELLS", "BBHOST_COPY_DEFS", "BBHOST_CB_RANGED", "BBHOST_BOUND_STORES",
                              "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_LIFT_BRANCH_NEST", "BBHOST_LIFT_SELECT_CHAINS",
                              "BBHOST_LIFT_EXPORT_PACKS", "BBHOST_GS_DEBUG"}) {

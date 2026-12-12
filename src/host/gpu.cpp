@@ -10769,7 +10769,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     params.l1_table = g.l1.address;
     params.lds_address = g.oob.address;  // BBHOST_OOB_COUNT=1: the counters (gcn::set_oob_count); 0 otherwise
     std::memcpy(params.user_sgpr, d.user_data, sizeof(params.user_sgpr));
-    drs_viewport_fill_params(params, pl.meta, stage_images, 1.0f, true);
+    drs_viewport_fill_params(params, pl.meta, stage_images, DrsPart{}, true);
     if (gds_bound) {
         params.gds_base = d.gds_base;
         // The words by their device addresses: the shader takes them as such,

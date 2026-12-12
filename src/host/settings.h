@@ -123,6 +123,19 @@ struct HostSettings {
     // AA), 1 Quality, 2 Balanced, 3 Performance. Follow the settings live.
     int upscaler = 0;
     int upscale_quality = 1;
+    // Dynamic resolution (host/drs_viewport.h, engine/render_scale.cpp): the
+    // 3D drawn in a part of the Resolution's targets, the part moved in steps
+    // of the Resolution's own shape to hold the frame rate. drs_target the
+    // frame rate it holds (0: the frame rate limit's), drs_min the smallest
+    // share of the Resolution each way. Followed live.
+    bool drs = true;
+    int drs_target = 0;
+    float drs_min = 0.75f;
+    // Checkerboard rendering: the 3D drawn at half the columns, the half
+    // alternating frame by frame, and the whole picture rebuilt from this
+    // frame's half and the last frames' by their motion (host/drs_viewport.h).
+    // Followed live.
+    bool checkerboard = false;
     // DLSS's render preset (NGX's number: 11 K, 10 J, 12 L, 13 M).
     int dlss_preset = 11;
     // Sharpness: RCAS over the upscaler's picture (host/upscale_pass.cpp),

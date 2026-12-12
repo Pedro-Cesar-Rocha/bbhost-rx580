@@ -22,6 +22,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <numeric>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -904,6 +905,9 @@ constexpr double kAim = 0.90, kSmooth = 0.15, kGain = 0.25, kDownRate = 0.03, kU
 
 struct State {
     double scale = 1.0, gpu = 0;
+    double want = 1.0;  // the controller's own, between the steps
+    std::uint32_t k = 0, steps = 0;  // the step shown: k / steps of the scene (steps = gcd of its sides)
+    int up = 0, down = 0, since = 0;
     std::uint64_t busy = 0, cmdbufs = 0;
     std::uint32_t scene_h = 0;
     std::uint64_t logged_flip = 0;
@@ -913,14 +917,22 @@ struct State {
 } g;
 
 void tick(std::uint64_t flip) {
-    static const double target = [] {
-        const char* e = std::getenv("BBHOST_DYNAMIC_RES");
-        return e ? std::atof(e) : 60.0;
-    }();
-    static const std::uint32_t min_lines = [] {
-        const char* e = std::getenv("BBHOST_DYNAMIC_RES_MIN");
-        return e ? static_cast<std::uint32_t>(std::atoi(e)) : 1080u;
-    }();
+    // Graphics > Dynamic resolution, its target and its lowest resolution
+    // (host/settings.h); BBHOST_DYNAMIC_RES=<fps> (0 off) and
+    // BBHOST_DYNAMIC_RES_MIN=<lines> win over them.
+    static const char* const env_target = std::getenv("BBHOST_DYNAMIC_RES");
+    static const char* const env_min = std::getenv("BBHOST_DYNAMIC_RES_MIN");
+    const HostSettings& hs = host_settings_ref();
+    const double target = env_target ? std::atof(env_target)
+                          : !hs.drs        ? 0.0
+                          : hs.drs_target  ? static_cast<double>(hs.drs_target)
+                          : hs.frame_cap > 0 ? static_cast<double>(std::min(hs.frame_cap, 240))
+                                             : 60.0;
+    // Graphics > Checkerboard rendering (BBHOST_CHECKERBOARD=0/1 wins): the
+    // columns halved, while no upscaler runs (its own jitter and history
+    // would fight the rebuild's).
+    static const char* const env_cb = std::getenv("BBHOST_CHECKERBOARD");
+    const bool cb = (env_cb ? env_cb[0] == '1' : hs.checkerboard) && !upscaler_method();
     // The scene's size: the render size when the scene is decoupled, else the Resolution's.
     std::uint32_t sw = 0, sh = 0;
     {
@@ -951,9 +963,13 @@ void tick(std::uint64_t flip) {
     const double busy_ms = g.busy ? static_cast<double>(b.busy_ns - g.busy) / 1e6 : 0;
     g.busy = b.busy_ns;
     if (target < 20.0 || !b.on) {
-        drs_viewport_set_scale(1.0f);
+        drs_viewport_set_scale(1.0f, cb);
+        g.k = 0;  // started again from the whole size when it is turned on
+        g.scale = 1.0;
         return;
     }
+    const std::uint32_t min_lines =
+        env_min ? static_cast<std::uint32_t>(std::atoi(env_min)) : static_cast<std::uint32_t>(std::lround(static_cast<double>(hs.drs_min) * sh));
     const double budget = 1000.0 / target;
     const double floor = std::min(1.0, static_cast<double>(std::min(min_lines, sh)) / sh);
     const bool in_world = loading_in_world() && !loading_screen_up();
@@ -967,8 +983,45 @@ void tick(std::uint64_t flip) {
     }();
     const double err = (kAim * budget - g.gpu) / budget;  // > 0: room
     const double step = std::clamp(kGain * err, -kDownRate, kUpRate);
-    g.scale = fixed > 0 ? std::clamp(fixed, 0.25, 1.0) : std::clamp(g.scale * (1.0 + step), floor, 1.0);
-    drs_viewport_set_scale(static_cast<float>(g.scale));
+    // The scale shown moves in steps that keep the scene's exact shape: k / gcd(w, h) of each side (2560x1440:
+    // 16k x 9k, 41 sizes from 1920x1080 to 2560x1440), every size whole pixels - a fraction's size has its edge
+    // pixels change every frame. The controller's own scale (want) moves freely; the step follows it once it has
+    // stayed past the next step's edge a while (kDownFrames, kUpFrames), one step at a time, a step up at least kSpacing frames
+    // after the last change (down kDownSpacing) - and want is kept within a step and a half of it, so it does not run on.
+    constexpr int kDownFrames = 10, kUpFrames = 180, kSpacing = 120, kDownSpacing = 30;
+    const std::uint32_t steps = std::gcd(sw, sh);
+    if (steps != g.steps || !g.k) {
+        g.steps = steps;
+        g.k = steps;
+        g.want = 1.0;
+    }
+    const std::uint32_t k_min = static_cast<std::uint32_t>(std::ceil(floor * steps - 1e-9));
+    g.want = std::clamp(g.want * (1.0 + step), floor, 1.0);
+    const double kw = g.want * steps;
+    ++g.since;
+    if (fixed > 0) {
+        g.k = std::clamp(static_cast<std::uint32_t>(std::lround(fixed * steps)), 1u, steps);
+    } else if (kw < static_cast<double>(g.k) - 0.6 && g.k > k_min) {
+        g.up = 0;
+        if (++g.down >= kDownFrames && g.since >= kDownSpacing) {
+            --g.k;
+            g.down = 0;
+            g.since = 0;
+        }
+    } else if (kw > static_cast<double>(g.k) + 1.25 && g.k < steps) {
+        g.down = 0;
+        if (++g.up >= kUpFrames && g.since >= kSpacing) {
+            ++g.k;
+            g.up = 0;
+            g.since = 0;
+        }
+    } else {
+        g.up = std::max(0, g.up - 1);
+        g.down = std::max(0, g.down - 1);
+    }
+    g.want = std::clamp(g.want, (g.k - 1.5) / steps, (g.k + 1.5) / steps);
+    g.scale = static_cast<double>(g.k) / steps;
+    drs_viewport_set_scale(static_cast<float>(g.scale), cb);
     g.worst = std::max(g.worst, frame_ms);
     g.sum += g.scale;
     g.lo = std::min(g.lo, g.scale);

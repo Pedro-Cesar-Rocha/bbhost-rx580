@@ -146,6 +146,10 @@ enum SettingId {
     kHdMotionBlur,
     kHdMotionBlurRes,
     kUpscaler,
+    kDynamicRes,
+    kDynamicResTarget,
+    kDynamicResMin,
+    kCheckerboard,
     kTaaStrength,
     kUpscaleQuality,
     kDlssPreset,
@@ -524,6 +528,30 @@ Setting g_set[kSettingCount] = {
      "packages have them. FSR 4 and frame generation run on Windows only. Changes at once.",
 #endif
      false},
+    // Dynamic resolution (host/drs_viewport.h): the 3D in a part of the
+    // Resolution's targets, its size moved in steps of the Resolution's own
+    // shape (2560x1440: 16x9 pixels a step) to hold the frame rate - no
+    // rebuild, no hitch, no upscaler: the part stretched to the screen.
+    {"dynamic_resolution", "Dynamic resolution", {"Off", "On"}, 1,
+     "Lowers the 3D's resolution a little where the GPU cannot hold the frame rate, and raises it back where it can, in "
+     "small steps of the Resolution's own shape, never below Lowest resolution. The menus and the HUD stay sharp. Changes "
+     "at once.",
+     false},
+    {"dynamic_resolution_target", "Dynamic resolution target", {"Frame rate limit", "30", "45", "60", "75", "90", "120"}, 0,
+     "The frame rate dynamic resolution holds: the frame rate limit's, or one of its own. Changes at once.", false},
+    {"dynamic_resolution_min", "Lowest resolution", {"50%", "60%", "67%", "75%", "83%", "90%"}, 3,
+     "The smallest the 3D gets under dynamic resolution, as a share of the Resolution each way: 75% of 2560x1440 is "
+     "1920x1080. Changes at once.",
+     false},
+    // Checkerboard rendering (host/drs_viewport.h): half the columns drawn
+    // each frame, the other half the last frame's, the picture rebuilt by
+    // the motion (the TAA's, host/upscale_pass.cpp) - about half the 3D's
+    // pixel work.
+    {"checkerboard", "Checkerboard rendering", {"Off", "On"}, 0,
+     "Draws half of the 3D's pixels each frame - every other column, alternating - and rebuilds the whole picture from "
+     "this frame's half and the last frame's, following the motion of the camera and the characters. Nearly halves the "
+     "3D's cost; fine detail in fast motion can shimmer. Works with dynamic resolution. Changes at once.",
+     false},
     // TAA's blend (host/upscale_pass.cpp record_taa): how much of each new
     // frame goes into the picture, the rest the history - 0% a fifth, 50% a
     // tenth (Numity1504's, the default), 100% a twenty-fifth (Unreal Engine
@@ -782,6 +810,10 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kFrameGeneration},
 #endif
     {Row::Option, nullptr, kResolution},
+    {Row::Option, nullptr, kDynamicRes},
+    {Row::Option, nullptr, kDynamicResTarget},
+    {Row::Option, nullptr, kDynamicResMin},
+    {Row::Option, nullptr, kCheckerboard},
     {Row::Option, nullptr, kUpscaler},
     {Row::Option, nullptr, kTaaStrength},  // (shown with TAA only: row_hidden)
     // The preset row (preset_row): for FSR its preset - the Upscaling quality
@@ -1592,6 +1624,14 @@ void rebuild_settings() {
         h.frame_generation = on_of(kFrameGeneration);
         h.motion_vectors = std::clamp(index_of(kMotionVectors), 0, 3);
         h.char_motion = index_of(kCharMotion) != 1;  // Precise, Off (the game's velocity map alone)
+    }
+    {
+        h.drs = on_of(kDynamicRes);
+        static constexpr int kTargets[] = {0, 30, 45, 60, 75, 90, 120};
+        h.drs_target = kTargets[std::clamp(index_of(kDynamicResTarget), 0, 6)];
+        static constexpr float kMins[] = {0.5f, 0.6f, 2.0f / 3.0f, 0.75f, 5.0f / 6.0f, 0.9f};
+        h.drs_min = kMins[std::clamp(index_of(kDynamicResMin), 0, 5)];
+        h.checkerboard = on_of(kCheckerboard);
     }
     h.text_scale = static_cast<float>(50 + std::clamp(index_of(kTextScale), 0, 50)) / 100.0f;
     h.skip_logos = on_of(kSkipLogos);
@@ -2702,6 +2742,7 @@ bool row_hidden(int id) {
     if (id == kMotionVectors || id == kCharMotion)
         return shown_index(kUpscaler) == 0 && !reads_on(g_set[kFrameGeneration], shown_index(kFrameGeneration));
     if (id == kStayBorderless) return shown_index(kWindowMode) != 1;  // (Borderless's alone)
+    if (id == kDynamicResTarget || id == kDynamicResMin) return !reads_on(g_set[kDynamicRes], shown_index(kDynamicRes));
     return false;
 }
 

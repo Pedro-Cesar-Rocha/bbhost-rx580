@@ -228,9 +228,12 @@ void busy_init_locked() {
         return;
     }
     // With tooling off it still runs when the performance overlay (F10) is on
-    // at the start: the bottleneck meter's verdict needs the GPU's load.
-    if (!host_tooling() && !(e && e[0] == '1') && !host_settings_ref().perf_overlay) {
-        host_log("gpu: busy meter off (tooling off; BBHOST_GPU_BUSY=1 or the performance overlay turns it on)");
+    // at the start - the bottleneck meter's verdict needs the GPU's load - or
+    // dynamic resolution, which follows the GPU's time a frame
+    // (engine/render_scale.cpp), or checkerboard rendering, which runs with it.
+    const HostSettings& hs = host_settings_ref();
+    if (!host_tooling() && !(e && e[0] == '1') && !hs.perf_overlay && !hs.drs && !hs.checkerboard) {
+        host_log("gpu: busy meter off (tooling off; BBHOST_GPU_BUSY=1, the performance overlay or dynamic resolution turns it on)");
         return;
     }
     std::uint32_t nq = 0;

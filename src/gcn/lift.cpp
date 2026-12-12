@@ -1188,7 +1188,7 @@ private:
                         in_frag_coord = builtin(p_in_v4f, spv::BiFragCoord);
                     }
                     Id c = extract(t_f32, m.load(t_v4f, in_frag_coord), static_cast<std::uint32_t>(k));
-                    if (k < 2 && drs_member) c = fmul(c, drs_value(kDrsFragInv));  // the whole target's pixel (set_viewport_drs)
+                    if (k < 2 && drs_member) c = fmul(c, drs_value(k ? kDrsFragInvY : kDrsFragInv));  // the whole target's pixel (set_viewport_drs)
                     if (k == 3) c = fdiv(cf(1.0f), c);
                     return flt(c);
                 }
@@ -2815,6 +2815,20 @@ private:
                 return out;
             });
     }
+    // `then_arm`'s vec4 where cond holds, else `otherwise` (computed before): a selection, so the arm's work is
+    // done only where it is wanted.
+    Id select_v4f(Id cond, const std::function<Id()>& then_arm, Id otherwise) {
+        const Id l_then = m.fresh(), l_merge = m.fresh();
+        const Id from = cur_label;
+        m.emit_void(spv::OpSelectionMerge, {l_merge, 0u});
+        m.emit_void(spv::OpBranchConditional, {cond, l_then, l_merge});
+        cur_label = m.label(l_then);
+        const Id a = then_arm();
+        const Id end_a = cur_label;
+        m.emit_void(spv::OpBranch, {l_merge});
+        cur_label = m.label(l_merge);
+        return m.emit(spv::OpPhi, t_v4f, {a, end_a, otherwise, from});
+    }
     // `body` where cond holds, as a selection; nothing joins.
     void if_then(Id cond, const std::function<void()>& body) {
         const Id l_then = m.fresh(), l_merge = m.fresh();
@@ -3211,8 +3225,8 @@ private:
         std::vector<Id> coords;
         for (int k = 0; k < ncoord; ++k) coords.push_back(to_i(as_u(value(256 + in.vaddr + k))));
         std::vector<Id> stored = coords;  // the bounds below stay the whole image's
-        if (const Id sc = drs_image(ii->second, b)) {
-            for (int k = 0; k < 2; ++k) stored[static_cast<std::size_t>(k)] = drs_int(stored[static_cast<std::size_t>(k)], sc);
+        if (Id sc[2]; drs_image(ii->second, b, sc)) {
+            for (int k = 0; k < 2; ++k) stored[static_cast<std::size_t>(k)] = drs_int(stored[static_cast<std::size_t>(k)], sc[k]);
         }
         const Id coord = ncoord == 1 ? stored[0] : m.emit(spv::OpCompositeConstruct, ncoord == 2 ? t_v2i : ncoord == 3 ? t_v3i : m.type_vector(t_i32, 4), stored);
         std::vector<Id> raws;
@@ -4171,14 +4185,38 @@ private:
         const Id zero = m.emit(spv::OpIEqual, t_bool, {bits, cu(0)});
         return m.emit(spv::OpSelect, t_f32, {zero, cf(1.0f), m.emit(spv::OpBitcast, t_f32, {bits})});
     }
-    // An image binding's part, where the stage reads it so (2D, not a cube).
-    Id drs_image(std::uint32_t ii, const ImageBinding& b) {
-        if (!drs_member || ii >= 16 || b.dim != spv::Dim2D || b.cube) return 0;
-        return drs_value(kDrsImage + ii);
+    // An image binding's part across and down, where the stage reads it so
+    // (2D, not a cube): false where not.
+    bool drs_image(std::uint32_t ii, const ImageBinding& b, Id (&sc)[2]) {
+        if (!drs_member || ii >= 16 || b.dim != spv::Dim2D || b.cube) return false;
+        sc[0] = drs_value(kDrsImage + ii);
+        sc[1] = drs_value(kDrsImageY + ii);
+        return true;
     }
     // Integer coordinates into the part: c * scale, rounded down.
     Id drs_int(Id c, Id scale) {
         return m.emit(spv::OpConvertFToS, t_i32, {fmul(m.emit(spv::OpConvertSToF, t_f32, {c}), scale)});
+    }
+    // The bilinear blend of a picture in part (scale `sc` across and down of the image's `size`) at texel position pos(k) (k 0, 1:
+    // x, y, in the part's texels, a texel's centre at whole numbers), kept inside the part: four texel fetches at
+    // `level`, their coordinates made by coord(x, y).
+    Id drs_bilinear(Id image, Id size, const Id (&sc)[2], Id level, const std::function<Id(Id, Id)>& coord, const std::function<Id(std::uint32_t)>& pos) {
+        Id c0[2], c1[2], f[2];
+        for (std::uint32_t k = 0; k < 2; ++k) {
+            const Id sz = m.emit(spv::OpConvertSToF, t_f32, {extract(t_i32, size, k)});
+            const Id hi = ext(spv::GlslFMax, {fsub(fmul(sz, sc[k]), cf(1.0f)), cf(0.0f)});
+            const Id p = ext(spv::GlslFClamp, {pos(k), cf(0.0f), hi});
+            const Id lo = ext(spv::GlslFloor, {p});
+            f[k] = fsub(p, lo);
+            c0[k] = m.emit(spv::OpConvertFToS, t_i32, {lo});
+            c1[k] = m.emit(spv::OpConvertFToS, t_i32, {ext(spv::GlslFMin, {fadd(lo, cf(1.0f)), ext(spv::GlslFloor, {hi})})});
+        }
+        const auto at = [&](Id x, Id y) { return m.emit(spv::OpImageFetch, t_v4f, {image, coord(x, y), spv::IoLod, level}); };
+        const Id fx = m.emit(spv::OpCompositeConstruct, t_v4f, {f[0], f[0], f[0], f[0]});
+        const Id fy = m.emit(spv::OpCompositeConstruct, t_v4f, {f[1], f[1], f[1], f[1]});
+        const Id top = m.ext_inst(t_v4f, spv::GlslFMix, {at(c0[0], c0[1]), at(c1[0], c0[1]), fx});
+        const Id bot = m.ext_inst(t_v4f, spv::GlslFMix, {at(c0[0], c1[1]), at(c1[0], c1[1]), fx});
+        return m.ext_inst(t_v4f, spv::GlslFMix, {top, bot, fy});
     }
     Id sampled_image(std::uint32_t ii, std::uint32_t si, Id& image) {
         Id sampler;
@@ -4305,8 +4343,11 @@ private:
         const int ncoord = coord_count(b.dim, b.arrayed);
         std::vector<Id> coords;
         for (int k = 0; k < ncoord; ++k) coords.push_back(to_i(as_u(vgpr(in.vaddr + k))));
-        if (const Id sc = drs_image(ii->second, b)) {
-            for (int k = 0; k < 2; ++k) coords[static_cast<std::size_t>(k)] = drs_int(coords[static_cast<std::size_t>(k)], sc);
+        const std::vector<Id> logical = coords;
+        Id drs_sc[2] = {0, 0};
+        const bool drs_part = drs_image(ii->second, b, drs_sc);
+        if (drs_part) {
+            for (int k = 0; k < 2; ++k) coords[static_cast<std::size_t>(k)] = drs_int(coords[static_cast<std::size_t>(k)], drs_sc[k]);
         }
         const Id coord = ncoord == 1 ? coords[0] : m.emit(spv::OpCompositeConstruct, ncoord == 2 ? t_v2i : ncoord == 3 ? t_v3i : m.type_vector(t_i32, 4), coords);
         const Id image = image_only(ii->second);
@@ -4318,6 +4359,25 @@ private:
         if (oob_base64) oob_image(ii->second, b, coords, in.op == 1 ? ops.back() : 0, false, in);  // gcn::set_oob_count
         const Id texel_type = b.kind == 1 ? t_v4u : b.kind == 2 ? m.type_vector(t_i32, 4) : t_v4f;
         Id texel = m.emit(spv::OpImageFetch, texel_type, ops);
+        // A pass at the whole size (a pixel shader not drawn in part, or a compute pass) reading a picture in part
+        // stretches it: its texel then the bilinear blend of the four nearest in the part, as a stretch filters - a
+        // texel fetch would repeat each texel (the picture blocky, its pixels doubled). Float images at level 0.
+        if (drs_part && b.kind == 0) {
+            m.capability(spv::CapImageQuery);
+            const Id level = in.op == 1 ? ops.back() : m.emit(spv::OpBitcast, t_i32, {cu(0)});
+            const Id drawn_whole = m.emit(spv::OpFOrdEqual, t_bool, {fmul(drs_value(kDrsFragInv), drs_value(kDrsFragInvY)), cf(1.0f)});
+            const Id whole = m.emit(spv::OpLogicalAnd, t_bool,
+                                    {drawn_whole, m.emit(spv::OpFOrdLessThan, t_bool, {ext(spv::GlslFMin, {drs_sc[0], drs_sc[1]}), cf(1.0f)})});
+            texel = select_v4f(whole, [&] {
+                const Id size = m.emit(spv::OpImageQuerySizeLod, b.arrayed ? t_v3i : t_v2i, {image, level});
+                std::vector<Id> lc = logical;
+                return drs_bilinear(image, size, drs_sc, level, [&](Id x, Id y) {
+                    lc[0] = x;
+                    lc[1] = y;
+                    return m.emit(spv::OpCompositeConstruct, ncoord == 2 ? t_v2i : ncoord == 3 ? t_v3i : m.type_vector(t_i32, 4), lc);
+                }, [&](std::uint32_t k) { return fsub(fmul(fadd(m.emit(spv::OpConvertSToF, t_f32, {logical[k]}), cf(0.5f)), drs_sc[k]), cf(0.5f)); });
+            }, texel);
+        }
         if (b.kind) texel = m.emit(spv::OpBitcast, t_v4f, {texel});
         int out = 0;
         for (std::uint32_t k = 0; k < 4; ++k) {
@@ -4455,20 +4515,19 @@ private:
             }
             offset = 0;
         }
-        if (const Id sc = drs_image(ii->second, b)) {
+        if (Id sc[2]; drs_image(ii->second, b, sc)) {
             // The picture's part: the coordinates and derivatives scaled into
             // it, and kept half a texel inside its right and bottom edges
             // while it is a part (the rest holds an older frame's texels).
-            m.capability(spv::CapImageQuery);
-            const Id size = m.emit(spv::OpImageQuerySizeLod, b.arrayed ? t_v3i : t_v2i, {image, m.emit(spv::OpBitcast, t_i32, {cu(0)})});
-            const Id part = m.emit(spv::OpFOrdLessThan, t_bool, {sc, cf(1.0f)});
             for (std::uint32_t k = 0; k < 2; ++k) {
-                const Id half = fdiv(cf(0.5f), m.emit(spv::OpConvertSToF, t_f32, {extract(t_i32, size, k)}));
-                const Id edge = m.emit(spv::OpSelect, t_f32, {part, fsub(sc, half), cf(3.0e38f)});
-                coords[k] = ext(spv::GlslFMin, {fmul(coords[k], sc), edge});
+                // The host's edge (none: no limit), so the stage asks the image nothing.
+                const std::uint32_t idx = (k ? kDrsEdgeY : kDrsEdgeX) + ii->second;
+                const Id bits = m.load(t_u32, m.access_chain(p_uni_u32, ubo_var, {cu(drs_member), cu(idx / 4), cu(idx % 4)}));
+                const Id edge = m.emit(spv::OpSelect, t_f32, {m.emit(spv::OpIEqual, t_bool, {bits, cu(0)}), cf(3.0e38f), m.emit(spv::OpBitcast, t_f32, {bits})});
+                coords[k] = ext(spv::GlslFMin, {fmul(coords[k], sc[k]), edge});
                 if (!gx.empty()) {
-                    gx[k] = fmul(gx[k], sc);
-                    gy[k] = fmul(gy[k], sc);
+                    gx[k] = fmul(gx[k], sc[k]);
+                    gy[k] = fmul(gy[k], sc[k]);
                 }
             }
             ++res.wave.drs_samples;
@@ -8318,7 +8377,7 @@ private:
             members.push_back(t_bias_arr);
         }
         if (viewport_drs() && (opt.stage == Stage::Pixel || compute())) {
-            const Id t_drs_arr = m.type_array(t_v4u, cu(5));
+            const Id t_drs_arr = m.type_array(t_v4u, cu(kDrsVec4s));
             m.decorate(t_drs_arr, spv::DecArrayStride, {16});
             drs_member = static_cast<std::uint32_t>(members.size());
             members.push_back(t_drs_arr);

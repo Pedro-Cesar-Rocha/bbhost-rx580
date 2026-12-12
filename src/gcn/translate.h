@@ -664,13 +664,18 @@ struct StageParams {
     std::uint32_t sampler_index[16];
     // set_viewport_drs (a pixel or compute stage): the float bits of the part
     // of each image binding's level 0 that holds its picture, from the top
-    // left (kDrsImage + n; 1 or 0 the whole of it), and of the part of the
-    // draw's targets it draws into, as 1 / that (kDrsFragInv; 1 or 0 all).
-    std::uint32_t drs[20];
+    // left, across and down (kDrsImage + n, kDrsImageY + n; 1 or 0 the whole
+    // of it), and of the part of the draw's targets it draws into, as 1 /
+    // that (kDrsFragInv, kDrsFragInvY; 1 or 0 all); and the largest
+    // normalized coordinate a sample may take in that part, half a texel
+    // inside its right and bottom edges (kDrsEdgeX + n, kDrsEdgeY + n; 0
+    // none). Across and down differ under checkerboard rendering (half the
+    // columns drawn).
+    std::uint32_t drs[68];
 };
-static_assert(offsetof(StageParams, image_index) == 384 && offsetof(StageParams, drs) == 512 && sizeof(StageParams) == 592,
+static_assert(offsetof(StageParams, image_index) == 384 && offsetof(StageParams, drs) == 512 && sizeof(StageParams) == 784,
               "the params block's layout is the shaders'");
-constexpr std::uint32_t kDrsImage = 0, kDrsFragInv = 16;
+constexpr std::uint32_t kDrsImage = 0, kDrsFragInv = 16, kDrsFragInvY = 17, kDrsEdgeX = 20, kDrsEdgeY = 36, kDrsImageY = 52, kDrsVec4s = 17;
 static_assert(offsetof(StageParams, gds_base) == 88 && offsetof(StageParams, gds_counter) == 288, "the params block's layout is the shaders'");
 constexpr std::uint32_t kGdsCounters = 8;  // StageParams::gds_counter
 // TessRole::LsCompute: StageParams::vertex_formats as the draw's control points.

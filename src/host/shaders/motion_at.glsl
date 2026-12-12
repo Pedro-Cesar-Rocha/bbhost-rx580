@@ -4,7 +4,20 @@
 // shaders open with), the characters' capture (cap_map) and the game's
 // velocity map (velo_map). Shared by the motion pass and TAA
 // (taa_resolve.comp works it out for its own tile and needs no motion pass).
-// The including shader defines MOTION_SAMPLER.
+// The including shader defines MOTION_SAMPLER. One whose picture is in a part
+// of its images (checkerboard_resolve.comp: xy a pixel of the part's own grid)
+// defines MOTION_CAP_XY(xy, uv), the capture's texel, and MOTION_VELO_UV(uv),
+// the velocity map's place; and MOTION_PREV_Z to have the point's distance in
+// the last camera's view (the camera's motion alone; -1 none) in motion_prev_z.
+#ifndef MOTION_CAP_XY
+#define MOTION_CAP_XY(xy, uv) (xy)
+#endif
+#ifndef MOTION_VELO_UV
+#define MOTION_VELO_UV(uv) (uv)
+#endif
+#ifdef MOTION_PREV_Z
+float motion_prev_z = -1.0;
+#endif
 vec2 motion_at(const ivec2 xy, const float raw) {
     const vec2 size = prev_proj.zw;
     vec2 mv = vec2(0.0);
@@ -23,6 +36,9 @@ vec2 motion_at(const ivec2 xy, const float raw) {
             const vec3 w = vec3(dot(now_r0.xyz, dir), dot(now_r1.xyz, dir), dot(now_r2.xyz, dir));
             gp = vec3(dot(prev_r0.xyz, w), dot(prev_r1.xyz, w), dot(prev_r2.xyz, w));
         }
+#ifdef MOTION_PREV_Z
+        motion_prev_z = d > 0.0 && d < 100000.0 ? gp.z : -1.0;
+#endif
         if (gp.z > 0.0001) {
             const vec2 prev_uv = vec2((gp.x / (prev_proj.x * gp.z) + 1.0) * 0.5, (-gp.y / (prev_proj.y * gp.z) + 1.0) * 0.5);
             mv = clamp((prev_uv - uv) * size, vec2(-60000.0), vec2(60000.0));
@@ -36,7 +52,7 @@ vec2 motion_at(const ivec2 xy, const float raw) {
         const int mode = int(velo_size.z + 0.5);
         bool captured = false;
         if (d > 0.0 && d < 100000.0) {
-            const vec4 c = texelFetch(sampler2D(cap_map, MOTION_SAMPLER), xy, 0);
+            const vec4 c = texelFetch(sampler2D(cap_map, MOTION_SAMPLER), MOTION_CAP_XY(xy, uv), 0);
             if (abs(c.a - 0.5) < 0.1 && c.b <= d * 1.004 + 0.01 && d - c.b <= d * 0.03 + 0.1) {
                 const vec2 own = vec2(-0.5 * c.r, 0.5 * c.g) * size;
                 if (!any(isnan(own)) && !any(isinf(own)) && all(lessThan(abs(own), size))) {
@@ -48,7 +64,7 @@ vec2 motion_at(const ivec2 xy, const float raw) {
         if (captured) {
         } else if (mode == 3 || mode == 5) {
             const float seen_d = d;  // the seen surface's view distance (d below is the map's delta)
-            const ivec2 vxy = clamp(ivec2(uv * velo_size.xy), ivec2(0), ivec2(velo_size.xy) - 1);
+            const ivec2 vxy = clamp(ivec2(MOTION_VELO_UV(uv) * velo_size.xy), ivec2(0), ivec2(velo_size.xy) - 1);
             const vec4 t = texelFetch(sampler2D(velo_map, MOTION_SAMPLER), vxy, 0);
             // Mode 5: the map's blue holds the mesh fragment's view distance,
             // and its motion is taken only where that fragment is the surface
@@ -68,7 +84,7 @@ vec2 motion_at(const ivec2 xy, const float raw) {
                 if (!any(isnan(own)) && !any(isinf(own)) && all(lessThan(abs(own), size))) mv = velo_size.w > 0.5 ? own : mv + own;
             }
         } else if (mode > 0) {
-            const ivec2 vxy = clamp(ivec2(uv * velo_size.xy), ivec2(0), ivec2(velo_size.xy) - 1);
+            const ivec2 vxy = clamp(ivec2(MOTION_VELO_UV(uv) * velo_size.xy), ivec2(0), ivec2(velo_size.xy) - 1);
             const vec2 raw = texelFetch(sampler2D(velo_map, MOTION_SAMPLER), vxy, 0).rg;
             const vec2 v = raw - 0.5;
             // What the camera's pass wrote for this motion: (uv now - uv then) x its scale.

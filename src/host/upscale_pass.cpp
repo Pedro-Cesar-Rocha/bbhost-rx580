@@ -62,7 +62,9 @@
 #include "host/framegen.h"
 #include "engine/render_scale.h"
 #include "host/gpu_internal.h"
+#include "host/drs_viewport.h"
 #include "host/shaders/camera_motion.spv.h"
+#include "host/shaders/checkerboard_resolve.spv.h"
 #include "host/shaders/capture_motion_frag.spv.h"
 #include "host/shaders/capture_motion_vert.spv.h"
 #include "host/shaders/motion_check.spv.h"
@@ -1114,6 +1116,171 @@ bool record_taa(VkCommandBuffer cb, const RtImage& scene, VkImageView depth, VkI
     return true;
 }
 
+// Checkerboard rendering's rebuild (host/drs_viewport.h,
+// shaders/checkerboard_resolve.comp): run in the upscaler's place
+// (upscale_locked) as a method of its own while no upscaler is chosen.
+constexpr int kUpscaleCheckerboard = 16;
+VkDescriptorSetLayout g_cb_set_layout = VK_NULL_HANDLE;
+VkPipelineLayout g_cb_layout = VK_NULL_HANDLE;
+VkPipeline g_cb_pipeline = VK_NULL_HANDLE;
+constexpr std::uint32_t kCbBindings = 9, kCbParamBytes = 208;
+// The constants' ring (binding 8): a slot a rebuild, far more slots than frames in flight.
+constexpr std::uint32_t kCbSlots = 64, kCbSlotBytes = 256;
+VkBuffer g_cb_ubo = VK_NULL_HANDLE;
+VkDeviceMemory g_cb_ubo_mem = VK_NULL_HANDLE;
+std::uint8_t* g_cb_ubo_map = nullptr;
+std::uint32_t g_cb_ubo_next = 0;
+OwnImage g_cb_hist[2];  // the picture with its view distance, one read and one written, changing places each frame
+int g_cb_read = 0;
+std::uint32_t g_cb_hist_w = 0, g_cb_hist_h = 0;  // the grid the read one holds
+int g_cb_phase = 0;   // the columns the camera's draws are moved onto this frame (render.cpp upscale_checkerboard_shift)
+bool g_cb_ran = false;  // the last frame's rebuild ran (its history good)
+
+VkDescriptorType cb_binding_type(std::uint32_t k) {
+    return k == 4 ? VK_DESCRIPTOR_TYPE_SAMPLER
+         : k == 5 || k == 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+         : k == 8           ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                            : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+}
+
+bool cb_pipeline_locked() {
+    static bool tried = false;
+    if (tried) return g_cb_pipeline != VK_NULL_HANDLE;
+    tried = true;
+    if (!g_taa_sampler) {  // (TAA's, made with its pipeline - which needs more push constants than some devices have)
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.maxLod = 0.0f;
+        if (vkCreateSampler(g.device, &si, nullptr, &g_taa_sampler) != VK_SUCCESS) return false;
+    }
+    g_cb_ubo = cap_buffer(VkDeviceSize{kCbSlots} * kCbSlotBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_cb_ubo_mem, nullptr, &g_cb_ubo_map);
+    if (!g_cb_ubo) return false;
+    VkDescriptorSetLayoutBinding binds[kCbBindings] = {};
+    for (std::uint32_t k = 0; k < kCbBindings; ++k) binds[k] = {k, cb_binding_type(k), 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sli.bindingCount = kCbBindings;
+    sli.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_cb_set_layout) != VK_SUCCESS) return false;
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_cb_set_layout;
+    if (vkCreatePipelineLayout(g.device, &pli, nullptr, &g_cb_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = sizeof(k_checkerboard_resolve_spv);
+    smi.pCode = k_checkerboard_resolve_spv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g.device, &smi, nullptr, &module) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = module;
+    ci.stage.pName = "main";
+    ci.layout = g_cb_layout;
+    const bool ok = vkCreateComputePipelines(g.device, g.cache, 1, &ci, nullptr, &g_cb_pipeline) == VK_SUCCESS;
+    vkDestroyShaderModule(g.device, module, nullptr);
+    if (!ok) g_cb_pipeline = VK_NULL_HANDLE;
+    host_log("checkerboard: the rebuild's pass %s", ok ? "ready" : "failed to build; the half columns stretched instead");
+    return ok;
+}
+
+// This frame's rebuild of the scene's part (grid_w x grid_h, the scene drawn
+// at half its columns) into g_output's top left, and the next history.
+// `motion` the motion pass's constants (motion_params), `velo` its velocity
+// map (null: none) and its part, the capture g_cap_map_view.
+bool record_checkerboard(VkCommandBuffer cb, const RtImage& scene, VkImageView depth, VkImageLayout depth_layout, std::uint32_t grid_w,
+                         std::uint32_t grid_h, bool reset, const float (&motion)[40], VkImageView velo, DrsPart velo_part) {
+    if (!cb_pipeline_locked()) return false;
+    // The camera's motion and the characters' capture alone: the velocity
+    // map, read by its encoding against the camera's, washed the rebuilt
+    // columns out in Central Yharnam (motion where nothing moved, the history
+    // taken from the wrong place and held to the neighbours' colours), and
+    // what moves of itself is the capture's (Character motion: Precise).
+    velo = VK_NULL_HANDLE;
+    for (OwnImage& h : g_cb_hist) {
+        if (!h.image && !make(h, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, g_w, g_h)) {
+            drop(g_cb_hist[0]);
+            drop(g_cb_hist[1]);
+            return false;
+        }
+    }
+    const VkDescriptorSet set = alloc_set_locked(g_cb_set_layout);
+    if (!set) return false;
+    OwnImage &read = g_cb_hist[g_cb_read], &write = g_cb_hist[g_cb_read ^ 1];
+    const bool no_history = reset || !read.initialised || !g_cb_ran || !g_cb_hist_w || !g_cb_hist_h;
+    const VkDescriptorImageInfo infos[kCbBindings - 1] = {
+        {VK_NULL_HANDLE, scene.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, no_history ? scene.view : read.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, velo ? velo : scene.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, depth, depth_layout},
+        {g_taa_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+        {VK_NULL_HANDLE, g_output.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, write.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, g_cap_map_view ? g_cap_map_view : scene.view,
+         g_cap_map_view ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
+    };
+    const std::uint32_t slot = g_cb_ubo_next++ % kCbSlots;
+    const VkDescriptorBufferInfo ubo{g_cb_ubo, VkDeviceSize{slot} * kCbSlotBytes, kCbParamBytes};
+    VkWriteDescriptorSet wr[kCbBindings] = {};
+    for (std::uint32_t k = 0; k < kCbBindings; ++k) {
+        wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[k].dstSet = set;
+        wr[k].dstBinding = k;
+        wr[k].descriptorCount = 1;
+        wr[k].descriptorType = cb_binding_type(k);
+        if (k == 8)
+            wr[k].pBufferInfo = &ubo;
+        else
+            wr[k].pImageInfo = &infos[k];
+    }
+    vkUpdateDescriptorSets(g.device, kCbBindings, wr, 0, nullptr);
+    struct {
+        float motion[40];
+        std::int32_t grid[4];
+        float hist[4];
+        float parts[4];
+    } pc{};
+    static_assert(sizeof(pc) == kCbParamBytes);
+    std::memcpy(pc.motion, motion, sizeof(pc.motion));
+    pc.motion[38] = 0.0f;  // (velo_size.z: no map - above)
+    pc.motion[18] = static_cast<float>(grid_w);  // (prev_proj.zw: the grid's size, the motion in its pixels)
+    pc.motion[19] = static_cast<float>(grid_h);
+    pc.grid[0] = static_cast<std::int32_t>(grid_w);
+    pc.grid[1] = static_cast<std::int32_t>(grid_h);
+    pc.grid[2] = g_cb_phase;
+    pc.grid[3] = no_history ? 1 : 0;
+    pc.hist[0] = static_cast<float>(no_history ? grid_w : g_cb_hist_w);
+    pc.hist[1] = static_cast<float>(no_history ? grid_h : g_cb_hist_h);
+    pc.hist[2] = static_cast<float>(g_w);
+    pc.hist[3] = static_cast<float>(g_h);
+    pc.parts[0] = velo_part.x;
+    pc.parts[1] = velo_part.y;
+    pc.parts[2] = static_cast<float>(grid_w / 2);  // the capture, drawn through the depth's viewport: the half grid
+    pc.parts[3] = static_cast<float>(grid_h);
+    barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    barrier(cb, write.image, VK_IMAGE_ASPECT_COLOR_BIT, write.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_cb_pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_cb_layout, 0, 1, &set, 0, nullptr);
+    std::memcpy(g_cb_ubo_map + static_cast<std::size_t>(slot) * kCbSlotBytes, &pc, sizeof(pc));
+    vkCmdDispatch(cb, (grid_w + 7) / 8, (grid_h + 7) / 8, 1);
+    barrier(cb, write.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    write.initialised = true;
+    g_cb_read ^= 1;
+    g_cb_hist_w = grid_w;
+    g_cb_hist_h = grid_h;
+    static bool told = false;
+    if (!told)
+        host_log("checkerboard: the first rebuild, %ux%u from %ux%u of the scene's %ux%u (velocity map %s, capture %s)", grid_w, grid_h,
+                 grid_w / 2, grid_h, g_w, g_h, velo ? "read" : "none", g_cap_map_view ? "read" : "none");
+    told = true;
+    return true;
+}
+
 // The embers: `picture` (the upscaled picture, readable) with the scene's
 // bright one-frame dots put back where `glow` shows them, into g_embers.
 VkDescriptorSetLayout g_ember_set_layout = VK_NULL_HANDLE;
@@ -1767,7 +1934,18 @@ void frame_alone_locked(RtImage& scene, RtImage& depth, const RtImage* glow, Hoo
 
 }  // namespace
 
-bool upscale_motion_on() { return upscaler_method() || framegen_active() || render_hooks_want_motion(); }
+float upscale_checkerboard_shift() {
+    // The scene's column i holds the picture's 2i + phase: the camera's draws
+    // moved by a quarter of a scene pixel, right for the even columns, left
+    // for the odd (a pixel's centre then samples the picture's column centre).
+    static const float sign = [] {
+        const char* e = std::getenv("BBHOST_CHECKERBOARD_SIGN");
+        return e && e[0] == '-' ? -1.0f : 1.0f;
+    }();
+    return sign * (g_cb_phase ? -0.25f : 0.25f);
+}
+
+bool upscale_motion_on() { return upscaler_method() || drs_viewport_checkerboard() || framegen_active() || render_hooks_want_motion(); }
 
 std::uint64_t upscale_velo_frame() { return g_velo_frame; }
 
@@ -1875,7 +2053,14 @@ void upscale_velo_copy_locked(RtImage& velo) {
 namespace {
 
 bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow, HookFrame& hf) {
-    const int method = upscaler_method();
+    // Checkerboard rendering's rebuild in the upscaler's place, while none is
+    // chosen and this frame's columns were halved (host/drs_viewport.h): the
+    // scene's part, half as wide as tall, made whole.
+    const DrsPart scene_part = drs_viewport_part(scene.base);
+    const bool checker = !upscaler_method() && drs_viewport_checkerboard() && scene_part.y > 0.0f &&
+                         std::fabs(scene_part.x * 2.0f - scene_part.y) < 1e-4f;
+    if (!checker && !upscaler_method()) g_cb_ran = false;
+    const int method = checker ? kUpscaleCheckerboard : upscaler_method();
     // Frame generation with no upscaler running (Upscaling off, or one this
     // GPU cannot run): the motion and its prepare at the scene's size, and the
     // scene left as the game drew it. A plugin's render hook that asks for the
@@ -1927,6 +2112,9 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         drop(g_taa_hist[0]);
         drop(g_taa_hist[1]);
         drop(g_taa_small);
+        drop(g_cb_hist[0]);
+        drop(g_cb_hist[1]);
+        g_cb_ran = false;
         drop(g_prev_scene);
         g_prev_scene_valid = false;
         g_w = scene.width;
@@ -1962,7 +2150,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                          static_cast<int>(depth.format));
             else
                 host_log("upscaler: %s at %ux%u (native, the scene's size), scene format %d, depth format %d",
-                         method == 1 ? "DLAA" : method == kUpscaleTaa ? "TAA" : "FSR native AA", g_w, g_h, static_cast<int>(scene.format), static_cast<int>(depth.format));
+                         method == 1 ? "DLAA" : method == kUpscaleTaa ? "TAA" : method == kUpscaleCheckerboard ? "checkerboard's rebuild" : "FSR native AA", g_w, g_h, static_cast<int>(scene.format), static_cast<int>(depth.format));
         }
     }
     if (!depth_view_locked(depth)) return false;
@@ -1981,7 +2169,17 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             const char* e = std::getenv("BBHOST_UPSCALE_MIP_BIAS");
             return !(e && e[0] == '0');
         }();
-        const float bias = !mip_bias_on || motion_only ? 0.0f
+        // Checkerboard rendering: half the columns double each texture's
+        // footprint across, and the level a sample takes follows the larger
+        // side - a level blurrier, the same blur in both halves (no detail
+        // for the rebuild to put together): one level sharper, as an
+        // upscaler's bias at half the width (BBHOST_CHECKERBOARD_BIAS).
+        static const float cb_bias = [] {
+            const char* e = std::getenv("BBHOST_CHECKERBOARD_BIAS");
+            return e ? static_cast<float>(std::atof(e)) : -1.0f;
+        }();
+        const float bias = checker && mip_bias_on ? cb_bias
+                           : !mip_bias_on || motion_only || checker ? 0.0f
                            : g_scaled               ? upscaler_mip_bias_sized(method, g_w, g_ow)
                                                     : upscaler_mip_bias(method, 0, g_ow, g_oh);
         if (!motion_only && (bias != g_mip_bias || remade))
@@ -2061,7 +2259,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     g_depth_r32_fresh = false;  // (record_motion writes this frame's, or TAA)
     // TAA works the motion out in its own pass (record_taa): the motion pass's
     // constants are kept for it instead, here, before the cameras move on.
-    const bool taa = method == kUpscaleTaa && taa_pipeline_locked();
+    const bool taa = (method == kUpscaleTaa && taa_pipeline_locked()) || (checker && cb_pipeline_locked());
     float taa_motion[40];
     motion_params(taa_motion, g_w, g_h, false, VK_NULL_HANDLE, 0, 0, 0, false);
     VkImageView taa_velo = VK_NULL_HANDLE;
@@ -2102,7 +2300,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     }
     // The frame described for the plugins (plugin API 27), with the camera its motion took.
     if (render_hooks_on())
-        describe_frame_locked(hf, g_w, g_h, g_ow, g_oh, motion_only ? BB_UPSCALE_NONE : static_cast<std::uint32_t>(method),
+        describe_frame_locked(hf, g_w, g_h, g_ow, g_oh, motion_only || checker ? BB_UPSCALE_NONE : static_cast<std::uint32_t>(method),
                               motion_only || !g_scaled ? BB_QUALITY_NATIVE : static_cast<std::uint32_t>(rs.quality), motion_only ? 0.0f : jitter_x,
                               motion_only ? 0.0f : jitter_y);
     g_cam_noted = false;
@@ -2158,8 +2356,13 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     c.depth_inverted = g_terms.inverted;
     c.output = {g_output.image, g_output.view, VK_FORMAT_R16G16B16A16_SFLOAT,
                 g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
-    profile_begin_locked(method == kUpscaleTaa ? &g_prof_taa : &g_prof_bridge);
-    const bool ok = method == kUpscaleTaa
+    // The rebuild's grid: the scene's part made as wide as tall.
+    const std::uint32_t grid_h = checker ? std::min(g_h, static_cast<std::uint32_t>(std::lround(scene_part.y * static_cast<float>(g_h)))) : g_h;
+    const std::uint32_t grid_w = checker ? std::min(g_w, 2u * static_cast<std::uint32_t>(std::lround(scene_part.x * static_cast<float>(g_w)))) : g_w;
+    profile_begin_locked(method == kUpscaleTaa || checker ? &g_prof_taa : &g_prof_bridge);
+    const bool ok = checker ? record_checkerboard(cb, scene, g_depth_view, depth_layout, grid_w, grid_h, c.reset, taa_motion, taa_velo,
+                                             drs_viewport_part(g_velo_base))
+                  : method == kUpscaleTaa
                         ? taa && record_taa(cb, scene, g_depth_view, depth_layout, jitter_x, jitter_y, c.reset,
                                             glow && glow->width == scene.width && glow->height == scene.height ? glow : nullptr, taa_motion,
                                             taa_velo, (framegen_active() || show_motion() > 0.0f || check_motion() > 0.0f) && !hooks_motion)
@@ -2170,6 +2373,10 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     if (!ok) return false;
     g_output.initialised = true;
     g_reset = false;
+    if (checker) {
+        g_cb_ran = true;
+        g_cb_phase ^= 1;  // the other columns next frame
+    }
     if (framegen_active()) {
         prepare_frame_generation(cb, depth, depth_layout, jitter_x, jitter_y, c.motion_scale);
         ::run_forget_recorded_locked();
@@ -2187,7 +2394,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     // The embers put back over it (record_embers), not in a test's view.
     profile_begin_locked(&g_prof_embers);
     // (TAA has its own, in its pass: Numity1504's TAA form, kept out of its history.)
-    if (glow && method != kUpscaleTaa && !test_view() && glow->width == scene.width && glow->height == scene.height &&
+    if (glow && method != kUpscaleTaa && !checker && !test_view() && glow->width == scene.width && glow->height == scene.height &&
         record_embers(cb, *picture_p, scene, *glow))
         picture_p = &g_embers;
     profile_end_locked();
@@ -2212,19 +2419,21 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     // Its picture into the scene.
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT);
+    // (The checkerboard's: its grid alone, the scene's part.)
     if (same_format) {
         VkImageCopy r{};
         r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        r.extent = {g_w, g_h, 1};
+        r.extent = {grid_w, grid_h, 1};
         vkCmdCopyImage(cb, picture.image, VK_IMAGE_LAYOUT_GENERAL, scene.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
     } else {
         VkImageBlit r{};
         r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        r.srcOffsets[1] = r.dstOffsets[1] = {static_cast<std::int32_t>(g_w), static_cast<std::int32_t>(g_h), 1};
+        r.srcOffsets[1] = r.dstOffsets[1] = {static_cast<std::int32_t>(grid_w), static_cast<std::int32_t>(grid_h), 1};
         vkCmdBlitImage(cb, picture.image, VK_IMAGE_LAYOUT_GENERAL, scene.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r, VK_FILTER_NEAREST);
     }
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    if (checker) drs_viewport_wrote(scene.base, DrsPart{scene_part.y, scene_part.y});  // the part as wide as tall again
     if (g_calls.fetch_add(1, std::memory_order_relaxed) == 0)
         host_log("upscaler: first upscale of the scene 0x%llx (depth 0x%llx)", static_cast<unsigned long long>(scene.base),
                  static_cast<unsigned long long>(depth.base));
@@ -2541,7 +2750,7 @@ void upscale_pass_hudless_bind_locked(std::uint64_t display_va, std::uint32_t di
 // A frame it could not run in starts the next one's history over.
 void upscale_pass_reset_locked() { g_reset = true; }
 
-float upscale_pass_mip_bias_locked() { return g_w && upscaler_method() ? g_mip_bias : 0.0f; }
+float upscale_pass_mip_bias_locked() { return g_w && (upscaler_method() || drs_viewport_checkerboard()) ? g_mip_bias : 0.0f; }
 
 VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t scene_h) {
     if (!g_scaled || !g_output_ready || !g_output.view || scene_w != g_w || scene_h != g_h) return VK_NULL_HANDLE;
