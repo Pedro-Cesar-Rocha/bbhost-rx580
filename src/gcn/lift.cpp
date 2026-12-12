@@ -1188,6 +1188,7 @@ private:
                         in_frag_coord = builtin(p_in_v4f, spv::BiFragCoord);
                     }
                     Id c = extract(t_f32, m.load(t_v4f, in_frag_coord), static_cast<std::uint32_t>(k));
+                    if (k < 2 && drs_member) c = fmul(c, drs_value(kDrsFragInv));  // the whole target's pixel (set_viewport_drs)
                     if (k == 3) c = fdiv(cf(1.0f), c);
                     return flt(c);
                 }
@@ -3209,7 +3210,11 @@ private:
         const int ncoord = coord_count(b.dim, b.arrayed);
         std::vector<Id> coords;
         for (int k = 0; k < ncoord; ++k) coords.push_back(to_i(as_u(value(256 + in.vaddr + k))));
-        const Id coord = ncoord == 1 ? coords[0] : m.emit(spv::OpCompositeConstruct, ncoord == 2 ? t_v2i : ncoord == 3 ? t_v3i : m.type_vector(t_i32, 4), coords);
+        std::vector<Id> stored = coords;  // the bounds below stay the whole image's
+        if (const Id sc = drs_image(ii->second, b)) {
+            for (int k = 0; k < 2; ++k) stored[static_cast<std::size_t>(k)] = drs_int(stored[static_cast<std::size_t>(k)], sc);
+        }
+        const Id coord = ncoord == 1 ? stored[0] : m.emit(spv::OpCompositeConstruct, ncoord == 2 ? t_v2i : ncoord == 3 ? t_v3i : m.type_vector(t_i32, 4), stored);
         std::vector<Id> raws;
         for (int k = 0, next = 0; k < 4; ++k) raws.push_back((in.dmask >> k) & 1 ? as_u(value(256 + in.vdata + next++)) : cu(0));
         raws = store_dst_sel(raws, as_u(read(static_cast<std::uint16_t>(in.srsrc + 3), in)));
@@ -4158,6 +4163,23 @@ private:
     // from the params block (StageParams::image_index / sampler_index, the
     // members after what the stage declares).
     std::uint32_t bindless_image_member = 7, bindless_sampler_member = 8;
+    // set_viewport_drs: StageParams::drs's member (0: not declared) and a
+    // value of it - a float, 1 where the host left 0.
+    std::uint32_t drs_member = 0;
+    Id drs_value(std::uint32_t idx) {
+        const Id bits = m.load(t_u32, m.access_chain(p_uni_u32, ubo_var, {cu(drs_member), cu(idx / 4), cu(idx % 4)}));
+        const Id zero = m.emit(spv::OpIEqual, t_bool, {bits, cu(0)});
+        return m.emit(spv::OpSelect, t_f32, {zero, cf(1.0f), m.emit(spv::OpBitcast, t_f32, {bits})});
+    }
+    // An image binding's part, where the stage reads it so (2D, not a cube).
+    Id drs_image(std::uint32_t ii, const ImageBinding& b) {
+        if (!drs_member || ii >= 16 || b.dim != spv::Dim2D || b.cube) return 0;
+        return drs_value(kDrsImage + ii);
+    }
+    // Integer coordinates into the part: c * scale, rounded down.
+    Id drs_int(Id c, Id scale) {
+        return m.emit(spv::OpConvertFToS, t_i32, {fmul(m.emit(spv::OpConvertSToF, t_f32, {c}), scale)});
+    }
     Id sampled_image(std::uint32_t ii, std::uint32_t si, Id& image) {
         Id sampler;
         if (ref.bindless) {
@@ -4283,6 +4305,9 @@ private:
         const int ncoord = coord_count(b.dim, b.arrayed);
         std::vector<Id> coords;
         for (int k = 0; k < ncoord; ++k) coords.push_back(to_i(as_u(vgpr(in.vaddr + k))));
+        if (const Id sc = drs_image(ii->second, b)) {
+            for (int k = 0; k < 2; ++k) coords[static_cast<std::size_t>(k)] = drs_int(coords[static_cast<std::size_t>(k)], sc);
+        }
         const Id coord = ncoord == 1 ? coords[0] : m.emit(spv::OpCompositeConstruct, ncoord == 2 ? t_v2i : ncoord == 3 ? t_v3i : m.type_vector(t_i32, 4), coords);
         const Id image = image_only(ii->second);
         std::vector<std::uint32_t> ops = {image, coord};
@@ -4429,6 +4454,24 @@ private:
                                                fdiv(cf(1.0f), m.emit(spv::OpConvertSToF, t_f32, {extent})), coords[k]});
             }
             offset = 0;
+        }
+        if (const Id sc = drs_image(ii->second, b)) {
+            // The picture's part: the coordinates and derivatives scaled into
+            // it, and kept half a texel inside its right and bottom edges
+            // while it is a part (the rest holds an older frame's texels).
+            m.capability(spv::CapImageQuery);
+            const Id size = m.emit(spv::OpImageQuerySizeLod, b.arrayed ? t_v3i : t_v2i, {image, m.emit(spv::OpBitcast, t_i32, {cu(0)})});
+            const Id part = m.emit(spv::OpFOrdLessThan, t_bool, {sc, cf(1.0f)});
+            for (std::uint32_t k = 0; k < 2; ++k) {
+                const Id half = fdiv(cf(0.5f), m.emit(spv::OpConvertSToF, t_f32, {extract(t_i32, size, k)}));
+                const Id edge = m.emit(spv::OpSelect, t_f32, {part, fsub(sc, half), cf(3.0e38f)});
+                coords[k] = ext(spv::GlslFMin, {fmul(coords[k], sc), edge});
+                if (!gx.empty()) {
+                    gx[k] = fmul(gx[k], sc);
+                    gy[k] = fmul(gy[k], sc);
+                }
+            }
+            ++res.wave.drs_samples;
         }
         const Id coord = ncoord == 1 ? coords[0] : m.emit(spv::OpCompositeConstruct, ncoord == 2 ? t_v2f : ncoord == 3 ? t_v3f : t_v4f, coords);
         if (!gx.empty()) {
@@ -8274,6 +8317,12 @@ private:
             members.push_back(t_bias_arr);
             members.push_back(t_bias_arr);
         }
+        if (viewport_drs() && (opt.stage == Stage::Pixel || compute())) {
+            const Id t_drs_arr = m.type_array(t_v4u, cu(5));
+            m.decorate(t_drs_arr, spv::DecArrayStride, {16});
+            drs_member = static_cast<std::uint32_t>(members.size());
+            members.push_back(t_drs_arr);
+        }
         const Id t_ubo = m.type_struct(members);
         m.decorate(t_ubo, spv::DecBlock);
         m.member_decorate(t_ubo, 0, spv::DecOffset, {0});
@@ -8289,6 +8338,7 @@ private:
             m.member_decorate(t_ubo, bindless_image_member, spv::DecOffset, {static_cast<std::uint32_t>(offsetof(StageParams, image_index))});
             m.member_decorate(t_ubo, bindless_sampler_member, spv::DecOffset, {static_cast<std::uint32_t>(offsetof(StageParams, sampler_index))});
         }
+        if (drs_member) m.member_decorate(t_ubo, drs_member, spv::DecOffset, {static_cast<std::uint32_t>(offsetof(StageParams, drs))});
         ubo_var = m.global_variable(m.type_pointer(spv::ScUniform, t_ubo), spv::ScUniform);
         m.decorate(ubo_var, spv::DecDescriptorSet, {opt.descriptor_set});
         m.decorate(ubo_var, spv::DecBinding, {tess && tess->own_params ? tess->params_binding : kBindingParams});

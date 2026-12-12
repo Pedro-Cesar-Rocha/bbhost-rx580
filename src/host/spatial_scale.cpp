@@ -7,7 +7,7 @@
 // size, which render.cpp hands to the copy in the scene's place (as an upscaler's picture is). One compute pass a frame,
 // recorded as the stream's ops: on an RX 580 at 1920x1080 to 2560x1440, 0.74 ms of GPU a frame and the copy's read of
 // the larger picture 0.09 ms more (BBHOST_GPU_PROFILE=3 lists it as "spatial-scale"); the 3D's edges carry ~20% more
-// high-frequency energy than the bilinear stretch's. BBHOST_SPATIAL_SCALE=0 keeps the bilinear stretch.
+// high-frequency energy than the bilinear stretch's. BBHOST_SPATIAL_SCALE=1 turns it on; the plain bilinear stretch by default.
 #include "host/gpu_internal.h"
 #include "host/shaders/spatial_scale.spv.h"
 #include "log.h"
@@ -147,7 +147,7 @@ bool make_picture(std::uint32_t w, std::uint32_t h) {
 bool spatial_scale_wanted() {
     static const bool wanted = [] {
         const char* e = std::getenv("BBHOST_SPATIAL_SCALE");
-        return !(e && e[0] == '0');
+        return e && e[0] == '1';  // off unless asked: the user wants the plain stretch, no upscaler
     }();
     return wanted;
 }

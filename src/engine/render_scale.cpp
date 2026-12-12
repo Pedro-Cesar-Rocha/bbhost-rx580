@@ -11,6 +11,7 @@
 #include "core/config.h"
 #include "engine/patch_manifest.h"
 #include "hle/modules.h"
+#include "host/drs_viewport.h"
 #include "host/gpu.h"
 #include "host/options.h"
 #include "host/plugins.h"
@@ -887,9 +888,122 @@ void tick(std::uint64_t flip) {
 
 }  // namespace dynres
 
-std::uint32_t render_scale_dynamic_height() { return dynres::g.h && dynres::g.h < dynres::g.full_h ? dynres::g.h : 0; }
+// Dynamic resolution within the targets (host/drs_viewport.h): the game's
+// scene stays its size and each frame's 3D is drawn in a part of it - no
+// rebuild, no hitch, so the scale moves every frame, as a console's does: a
+// controller on the GPU's time a frame, which it holds at kAim of the
+// interval. The GPU's time follows the scale a frame or two late (the
+// command buffers' completion): smoothed (kSmooth), the scale moves by a
+// share of the error each frame, faster down than up (kDownRate, kUpRate a
+// frame at most), and holds through a loading screen and a frame of the
+// game's own hitch. Between BBHOST_DYNAMIC_RES_MIN lines (1080 by default)
+// and the scene's own; BBHOST_DYNAMIC_RES=<fps> the frame rate (60), 0 off.
+namespace drsv {
 
-void dynamic_resolution(std::uint64_t flip) { dynres::tick(flip); }
+constexpr double kAim = 0.90, kSmooth = 0.15, kGain = 0.25, kDownRate = 0.03, kUpRate = 0.006;
+
+struct State {
+    double scale = 1.0, gpu = 0;
+    std::uint64_t busy = 0, cmdbufs = 0;
+    std::uint32_t scene_h = 0;
+    std::uint64_t logged_flip = 0;
+    std::chrono::steady_clock::time_point last;
+    double worst = 0, sum = 0, lo = 1, hi = 0;
+    int n = 0;
+} g;
+
+void tick(std::uint64_t flip) {
+    static const double target = [] {
+        const char* e = std::getenv("BBHOST_DYNAMIC_RES");
+        return e ? std::atof(e) : 60.0;
+    }();
+    static const std::uint32_t min_lines = [] {
+        const char* e = std::getenv("BBHOST_DYNAMIC_RES_MIN");
+        return e ? static_cast<std::uint32_t>(std::atoi(e)) : 1080u;
+    }();
+    // The scene's size: the render size when the scene is decoupled, else the Resolution's.
+    std::uint32_t sw = 0, sh = 0;
+    {
+        RenderScale rs;
+        bool scaled = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            scaled = g_scaled.load(std::memory_order_relaxed);
+            rs = g_now;
+        }
+        if (scaled) {
+            sw = rs.render_w;
+            sh = rs.render_h;
+        } else {
+            unsigned w = 0, h = 0;
+            live_resolution_current(&w, &h);
+            sw = w;
+            sh = h;
+        }
+    }
+    if (!sw || !sh) return;
+    drs_viewport_scene_size(sw, sh);
+    g.scene_h = sh;
+    const auto now = std::chrono::steady_clock::now();
+    const double frame_ms = g.last.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(now - g.last).count() : 0;
+    g.last = now;
+    const GpuBusy b = host_gpu_busy();
+    const double busy_ms = g.busy ? static_cast<double>(b.busy_ns - g.busy) / 1e6 : 0;
+    g.busy = b.busy_ns;
+    if (target < 20.0 || !b.on) {
+        drs_viewport_set_scale(1.0f);
+        return;
+    }
+    const double budget = 1000.0 / target;
+    const double floor = std::min(1.0, static_cast<double>(std::min(min_lines, sh)) / sh);
+    const bool in_world = loading_in_world() && !loading_screen_up();
+    // A flip's share of the GPU's time: what completed since the last one. A
+    // hitch's frame (and a loading screen's) is no reading of the 3D's cost.
+    if (!in_world || frame_ms > 50.0 || busy_ms <= 0.0 || busy_ms > 4.0 * budget) return;
+    g.gpu = g.gpu > 0 ? g.gpu + kSmooth * (busy_ms - g.gpu) : busy_ms;
+    static const double fixed = [] {  // BBHOST_DRS_FIXED=<scale>: held there (a test)
+        const char* e = std::getenv("BBHOST_DRS_FIXED");
+        return e ? std::atof(e) : 0.0;
+    }();
+    const double err = (kAim * budget - g.gpu) / budget;  // > 0: room
+    const double step = std::clamp(kGain * err, -kDownRate, kUpRate);
+    g.scale = fixed > 0 ? std::clamp(fixed, 0.25, 1.0) : std::clamp(g.scale * (1.0 + step), floor, 1.0);
+    drs_viewport_set_scale(static_cast<float>(g.scale));
+    g.worst = std::max(g.worst, frame_ms);
+    g.sum += g.scale;
+    g.lo = std::min(g.lo, g.scale);
+    g.hi = std::max(g.hi, g.scale);
+    ++g.n;
+    if (flip >= g.logged_flip + 120) {
+        g.logged_flip = flip;
+        host_log("dynamic resolution: %u lines now (%u-%u over the last %d frames, mean %.0f), GPU %.2f ms a frame (aim %.2f), "
+                 "longest frame %.1f ms; %s",
+                 static_cast<unsigned>(std::lround(g.scale * sh)), static_cast<unsigned>(std::lround(g.lo * sh)),
+                 static_cast<unsigned>(std::lround(g.hi * sh)), g.n, g.sum / std::max(1, g.n) * sh, g.gpu, kAim * budget, g.worst,
+                 drs_viewport_report().c_str());
+        g.worst = g.sum = 0;
+        g.lo = 1;
+        g.hi = 0;
+        g.n = 0;
+    }
+}
+
+}  // namespace drsv
+
+std::uint32_t render_scale_dynamic_height() {
+    if (drs_viewport_on()) {
+        const float s = drs_viewport_scale();
+        return s < 1.0f && drsv::g.scene_h ? static_cast<std::uint32_t>(std::lround(s * drsv::g.scene_h)) : 0;
+    }
+    return dynres::g.h && dynres::g.h < dynres::g.full_h ? dynres::g.h : 0;
+}
+
+void dynamic_resolution(std::uint64_t flip) {
+    if (drs_viewport_on())
+        drsv::tick(flip);
+    else
+        dynres::tick(flip);
+}
 
 void render_scale_flip(std::uint64_t flip) {
     dynamic_resolution(flip);

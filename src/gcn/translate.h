@@ -662,8 +662,15 @@ struct StageParams {
     // renderer's global descriptor arrays (images[n], samplers[n]).
     std::uint32_t image_index[16];
     std::uint32_t sampler_index[16];
+    // set_viewport_drs (a pixel or compute stage): the float bits of the part
+    // of each image binding's level 0 that holds its picture, from the top
+    // left (kDrsImage + n; 1 or 0 the whole of it), and of the part of the
+    // draw's targets it draws into, as 1 / that (kDrsFragInv; 1 or 0 all).
+    std::uint32_t drs[20];
 };
-static_assert(offsetof(StageParams, image_index) == 384 && sizeof(StageParams) == 512, "the params block's layout is the shaders'");
+static_assert(offsetof(StageParams, image_index) == 384 && offsetof(StageParams, drs) == 512 && sizeof(StageParams) == 592,
+              "the params block's layout is the shaders'");
+constexpr std::uint32_t kDrsImage = 0, kDrsFragInv = 16;
 static_assert(offsetof(StageParams, gds_base) == 88 && offsetof(StageParams, gds_counter) == 288, "the params block's layout is the shaders'");
 constexpr std::uint32_t kGdsCounters = 8;  // StageParams::gds_counter
 // TessRole::LsCompute: StageParams::vertex_formats as the draw's control points.
@@ -699,6 +706,17 @@ TranslateResult translate(const Program& program, const TranslateOptions& option
 // is the same texel (a gather keeps its Offset: shaderImageGatherExtended).
 void set_runtime_sample_offsets(bool on);
 bool runtime_sample_offsets();
+
+// Dynamic resolution within the targets (host/render.cpp): the scene's
+// targets keep their size and a frame draws into the top-left part of them,
+// its scale changing a frame at a time. On, a lifted pixel or compute stage
+// reads StageParams::drs: a sampled 2D image's coordinates (normalized or
+// integer, and a sample's derivatives) and a compute stage's storage-image
+// stores scaled by their binding's part, a sample kept inside that part; and
+// a pixel's position (FragCoord x, y) divided by the draw's, so the game's
+// shaders see the whole target's coordinates.
+void set_viewport_drs(bool on);
+bool viewport_drs();
 
 // Typed buffer loads (tbuffer_load_format_*) take the identity select - X000,
 // XY00, XYZ0 or XYZW by the format's components - whatever the V#'s DST_SEL

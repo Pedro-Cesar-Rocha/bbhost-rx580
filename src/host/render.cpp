@@ -12,6 +12,7 @@
 #include "engine/plugin_dialog.h"
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
+#include "host/drs_viewport.h"
 #include "host/clip_control.h"
 #include "host/copy_census.h"
 #include "host/full_write.h"
@@ -16270,6 +16271,8 @@ bool copy_overlap_locked(RtImage& src, std::uint64_t src_base, std::uint64_t dst
 
 bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, std::size_t bytes, const char* via) {
     t_copy_via = via;
+    // A copy holds its source's picture where the source did (host/drs_viewport.h), made or left unmade.
+    if (drs_viewport_on()) drs_viewport_wrote(dst_base, drs_viewport_part(src_base));
     // BBHOST_WATCH_COPY_DST=0x<base>: every whole-target copy into that
     // address, with the flip. A frame can go wrong without any draw being
     // different - the engine also moves whole surfaces around, and a copy from
@@ -26012,12 +26015,32 @@ static bool draw_impl(const GpuDraw& d) {
     int reused_way[2] = {-1, -1};
     std::uint32_t stage_named[2] = {0, 0};  // user-data dwords each stage built from GX
     bool camera_draw = false;  // its vertex stage reads the camera's view block (the upscaler's jitter)
+    // Dynamic resolution within the targets (host/drs_viewport.h): the part of
+    // the scene's targets this draw draws into.
+    float drs_scale = 1.0f;
+    if (drs_viewport_on()) {
+        std::uint64_t bases[9] = {};
+        std::uint32_t ws[9] = {}, hs[9] = {};
+        for (int t = 0; t < 8; ++t) {
+            if (!s.color[t]) continue;
+            bases[t] = s.color[t]->base;
+            ws[t] = s.color[t]->width;
+            hs[t] = s.color[t]->height;
+        }
+        if (s.depth) {
+            bases[8] = s.depth->base;
+            ws[8] = s.depth->width;
+            hs[8] = s.depth->height;
+        }
+        drs_scale = drs_viewport_draw_scale(bases, ws, hs, 9);
+    }
     for (int st = 0; st < 2; ++st) {
         const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
         const std::size_t stage_writes = writes.size();
         gcn::StageParams params{};
         params.l1_table = g.l1.address;
         std::memcpy(params.user_sgpr, st == 0 ? s.vs_user : s.ps_user, sizeof(params.user_sgpr));
+        if (st == 1) drs_viewport_fill_params(params, meta, stage_images[1], drs_scale, false);
         params.lds_address = g.oob.address;  // BBHOST_OOB_COUNT=1: the counters (gcn::set_oob_count); 0 otherwise
         if (st == 0 && particle_args) params.lds_address = particle_args;
         if (st == 0 && t_tess) {
@@ -27887,6 +27910,12 @@ static bool draw_impl(const GpuDraw& d) {
         vp.y *= occ_sy;
         vp.height *= occ_sy;
     }
+    if (drs_scale != 1.0f) {  // into the scene targets' part (host/drs_viewport.h)
+        vp.x *= drs_scale;
+        vp.width *= drs_scale;
+        vp.y *= drs_scale;
+        vp.height *= drs_scale;
+    }
     // A reversed range (zscale < 0) stays reversed: Vulkan only requires
     // both ends inside [0, 1].
     vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f);
@@ -27934,6 +27963,15 @@ static bool draw_impl(const GpuDraw& d) {
         sc.offset.y = static_cast<std::int32_t>(static_cast<float>(sc.offset.y) * occ_sy);
         sc.extent.width = static_cast<std::uint32_t>(std::ceil(static_cast<float>(sc.extent.width) * occ_sx));
         sc.extent.height = static_cast<std::uint32_t>(std::ceil(static_cast<float>(sc.extent.height) * occ_sy));
+    }
+    if (drs_scale != 1.0f) {
+        const float x0 = std::floor(static_cast<float>(sc.offset.x) * drs_scale), y0 = std::floor(static_cast<float>(sc.offset.y) * drs_scale);
+        const float x1 = std::ceil(static_cast<float>(sc.offset.x + static_cast<std::int64_t>(sc.extent.width)) * drs_scale);
+        const float y1 = std::ceil(static_cast<float>(sc.offset.y + static_cast<std::int64_t>(sc.extent.height)) * drs_scale);
+        sc.offset.x = static_cast<std::int32_t>(x0);
+        sc.offset.y = static_cast<std::int32_t>(y0);
+        sc.extent.width = static_cast<std::uint32_t>(std::max(0.0f, x1 - x0));
+        sc.extent.height = static_cast<std::uint32_t>(std::max(0.0f, y1 - y0));
     }
     if (t_elide_mutant_draw == 2 && sc.extent.height > 1) --sc.extent.height;  // BBHOST_COPY_ELIDE_MUTANT=2: a proven draw a row short
     sc.extent.width = std::min<std::uint32_t>(sc.extent.width, pass_ext.width > static_cast<std::uint32_t>(sc.offset.x) ? pass_ext.width - sc.offset.x : 0);

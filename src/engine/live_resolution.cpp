@@ -12,6 +12,7 @@
 #include "engine/patch_manifest.h"
 #include "engine/render_scale.h"
 #include "hle/modules.h"
+#include "host/drs_viewport.h"
 #include "host/gpu.h"
 #include "host/options.h"
 #include "host/window.h"
@@ -311,6 +312,7 @@ GUEST_ABI std::int64_t yebis_heap_fill_hook(std::uint64_t, const std::uint64_t* 
         std::memset(d, c, n);
         return 1;
     }
+    drs_viewport_yebis_heap(saved[5], saved[5] + n);  // YEBIS's targets: not the scene's (host/drs_viewport.h)
     const std::uint64_t step = (n / parts + 0xfff) & ~0xfffull;
     std::vector<std::thread> helpers;
     std::atomic<std::uint64_t> pages{0};
@@ -323,6 +325,7 @@ GUEST_ABI std::int64_t yebis_heap_fill_hook(std::uint64_t, const std::uint64_t* 
     for (std::thread& t : helpers) t.join();
     g_fill_pages.store(pages.load());
     g_fill_total.store(n >> 12);
+    drs_viewport_yebis_heap(saved[5], saved[5] + n);  // YEBIS's targets: not the scene's (host/drs_viewport.h)
     return 1;
 }
 

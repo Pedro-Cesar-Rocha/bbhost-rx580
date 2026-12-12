@@ -39,6 +39,7 @@ struct WaveOps {
     // semantic (kept)
     std::uint32_t quad_swizzles = 0;  // ds_swizzle_b32 within a quad: QuadReadLaneAt / QuadReadAcross*
     std::uint32_t implicit_lod = 0;   // samples whose LOD comes from the quad's derivatives
+    std::uint32_t drs_samples = 0;    // samples scaled into their image's part (set_viewport_drs)
     std::uint32_t lod_queries = 0;    // image_get_lod: CalculateLevelOfDetailUnclamped
     std::uint32_t helper_queries = 0; // whether a quad holds a live pixel (HelperInvocation + quad reads)
     std::uint32_t discards = 0;       // pixels discarded: EXEC clear at s_endpgm, or a clip distance below 0

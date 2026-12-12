@@ -4,6 +4,7 @@
 #include "core/portable.h"
 #include "engine/gx_resources.h"
 #include "engine/live_resolution.h"
+#include "host/drs_viewport.h"
 #include "host/apu_memory.h"
 #include "host/copy_census.h"
 #include "host/heap_compact.h"
@@ -4839,6 +4840,7 @@ bool init_locked() {
     const char* ro = std::getenv("BBHOST_RUNTIME_OFFSETS");
     const bool runtime_offsets = fm8.maintenance8 == VK_TRUE && !(ro && ro[0] == '0');
     gcn::set_runtime_sample_offsets(runtime_offsets);
+    gcn::set_viewport_drs(drs_viewport_on());
     host_log("gpu: run-time image offsets: maintenance8 %s, gather-extended %s",
              runtime_offsets   ? "on"
              : fm8.maintenance8 ? "on, but a sample's offset moves its coordinates (BBHOST_RUNTIME_OFFSETS=0)"
@@ -10767,6 +10769,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     params.l1_table = g.l1.address;
     params.lds_address = g.oob.address;  // BBHOST_OOB_COUNT=1: the counters (gcn::set_oob_count); 0 otherwise
     std::memcpy(params.user_sgpr, d.user_data, sizeof(params.user_sgpr));
+    drs_viewport_fill_params(params, pl.meta, stage_images, 1.0f, true);
     if (gds_bound) {
         params.gds_base = d.gds_base;
         // The words by their device addresses: the shader takes them as such,
@@ -11397,6 +11400,7 @@ std::string host_gpu_compile_report() {
 }
 
 void host_gpu_frame_recorded() {
+    drs_viewport_frame_end();  // the next frame's scale (host/drs_viewport.h)
     override_data_latch();  // the plugins' shader data: the next frame reads what they wrote by now
 }
 

@@ -3223,6 +3223,10 @@ bool host_window_pump() {
         if (render_scale_on(&rs))
             std::snprintf(text, sizeof(text), "3D %ux%u%s  %.1f ms  max %.1f", rs.render_w, rs.render_h,
                           render_scale_dynamic_height() ? " (dynamic)" : "", mean, worst);
+        else if (ow && oh && render_scale_dynamic_height())
+            std::snprintf(text, sizeof(text), "3D %ux%u (dynamic)  %.1f ms  max %.1f",
+                          static_cast<unsigned>(std::lround(static_cast<double>(ow) * render_scale_dynamic_height() / oh)), render_scale_dynamic_height(),
+                          mean, worst);
         else if (ow && oh)
             std::snprintf(text, sizeof(text), "3D %ux%u  %.1f ms  max %.1f", ow, oh, mean, worst);
         else
