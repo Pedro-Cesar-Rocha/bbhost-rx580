@@ -6,8 +6,12 @@
 #include "core/thunk.h"
 #include "engine/graphics_patch.h"
 #include "engine/live_resolution.h"
+#include "engine/loading.h"
+#include "engine/world_chr.h"
+#include "core/config.h"
 #include "engine/patch_manifest.h"
 #include "hle/modules.h"
+#include "host/gpu.h"
 #include "host/options.h"
 #include "host/plugins.h"
 #include "host/scene_look.h"
@@ -18,9 +22,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <initializer_list>
 #include <mutex>
 #include <string>
@@ -212,6 +219,9 @@ std::mutex g_mu;                    // g_now
 RenderScale g_now;                  // the sizes in the code now
 std::atomic<bool> g_scaled{false};  // the 3D is at the render size (render_scale_on)
 std::atomic<bool> g_ready{false};   // render_scale_gx_init ran
+// Dynamic resolution (BBHOST_DYNAMIC_RES=<fps>, 60 by default, 0 off): the height the 3D is drawn at, 0 for the
+// Resolution's own. render_scale_flip moves it from the GPU's time a frame and asks for a rebuild (engine/live_resolution.h).
+std::atomic<std::uint32_t> g_dyn_h{0};
 
 bool write_values(const RenderScale& rs) {
     if (!g_image) return false;
@@ -451,6 +461,11 @@ RenderScale wanted(std::uint32_t output_w, std::uint32_t output_h, bool upscaler
         base_h = std::max<std::uint32_t>(static_cast<std::uint32_t>(output_h * k) & ~3u, 4);
         if (upscaler) rs.quality = std::max(rs.quality, 1);  // drawn smaller than the output: the upscaler brings it up
     }
+    if (const std::uint32_t dh = g_dyn_h.load(std::memory_order_relaxed); dh && dh < base_h) {
+        base_w = std::max<std::uint32_t>(static_cast<std::uint32_t>((static_cast<std::uint64_t>(base_w) * dh + base_h / 2) / base_h) & ~3u, 4);
+        base_h = std::max<std::uint32_t>(dh & ~3u, 4);
+        if (upscaler) rs.quality = std::max(rs.quality, 1);
+    }
     render_scale_size(quality && upscaler ? quality : 0, base_w, base_h, &rs.render_w, &rs.render_h);
     return rs;
 }
@@ -642,7 +657,242 @@ bool render_scale_retarget(std::uint32_t output_w, std::uint32_t output_h, std::
     return true;
 }
 
+// Dynamic resolution (BBHOST_DYNAMIC_RES=<fps>, 60 by default, 0 off): the 3D's height, anywhere from the
+// Resolution's own down to BBHOST_DYNAMIC_RES_MIN (1080 by default; the Resolution's when it is lower), in steps
+// of 8 lines, the width following the Resolution's shape - the tallest that the GPU's frame fits the frame rate's
+// interval at, with room to spare.
+//
+// A change of size is a rebuild of the scene's targets and of YEBIS behind them (engine/live_resolution.h): 40 ms
+// of the game's own work on an RX 580 and an i3-10105F, and a few slower frames after, a hitch each time. So it
+// moves only as far as it has to and not often:
+//   - down when the frames run late (the GPU over the interval two windows running), straight to the height the
+//     cost model says fits;
+//   - up when there has been room for at least 16 more lines for kUpWindows windows (about 10 s; a window without
+//     room takes two back, not all of them), to the height that fits the interval at kUpHeadroom - not far under
+//     the line it comes down at (0.97), since at 2560x1440 most of the GPU's frame does not move with the 3D:
+//     Hunter's Dream is 15.3 ms at 1080 lines and 18.0 at 1440, room for about 1120 at 60 fps, which a wider
+//     margin (0.80 before) never let it take. A height that had to come down within kTried windows of the move up
+//     is the block's ceiling for kCeilingWindows windows (Central Yharnam's model step from 1080 to 1288 came back
+//     in three rebuilds); never sooner than kQuiet windows after the last change;
+//   - as an area comes in (the first frames in the world after a loading screen, which fade in) to the height learnt
+//     for that map block, kept across runs in dynamic-resolution.txt beside the options.
+// The GPU's time a frame (host_gpu_busy, all of our command buffers) is read every kWindow flips; the cost is
+// modelled as fixed + variable * (height share)^2: shadows, the post chain and the HUD at the output size do not move
+// with the 3D (about 60% of the frame in Central Yharnam at 2560x1440 on an RX 580), the two parts solved from two
+// heights a block has been seen at, a default split before.
+namespace dynres {
+
+constexpr std::uint64_t kWindow = 60;
+constexpr double kHeadroom = 0.90;    // the GPU's time against the interval, going down
+constexpr double kUpHeadroom = 0.93;  // ... going up: the line it comes down at is 0.97
+constexpr double kOver = 0.97, kOverLate = 0.93;  // the GPU over the interval; or this with frames running late
+constexpr double kFixedShare = 0.55;  // the fixed part at the full height, before a block's own is known
+constexpr int kUpWindows = 10, kQuiet = 10, kStep = 8, kTried = 30, kCeilingWindows = 300;
+
+struct Seen {
+    // Smoothed GPU time a frame at a height (bucketed by kStep), and the heights seen.
+    std::map<std::uint32_t, double> gpu_ms;
+    std::uint32_t ceiling = 0;  // a height up that had to come back down; 0: none
+    int ceiling_left = 0;       // windows it holds for
+};
+
+struct State {
+    double target = 0;
+    std::uint32_t full_h = 0, min_h = 0, h = 0;  // h: now (full_h for the Resolution's own)
+    std::map<std::uint32_t, std::uint32_t> chosen;  // map block -> height
+    std::map<std::uint32_t, Seen> seen;
+    std::uint32_t block = 0;
+    bool in_world = false;
+    int settle = 0, quiet = 0, over = 0, up = 0;
+    int since_up = 1 << 20;     // windows since the last move up
+    std::uint32_t up_from = 0;  // the height it went up from
+    std::uint64_t window_flip = 0, busy_ns = 0;
+    std::chrono::steady_clock::time_point last_t, window_t;
+    std::uint32_t late = 0, hitch = 0;
+    bool file_read = false;
+} g;
+
+std::string file_path() { return config_user_dir() + "/dynamic-resolution.txt"; }
+
+void read_file() {
+    g.file_read = true;
+    std::ifstream f(file_path());
+    std::uint32_t block = 0, h = 0;
+    while (f >> std::hex >> block >> std::dec >> h)
+        if (h >= 360) g.chosen[block] = h;
+}
+
+void write_file() {
+    std::ofstream f(file_path(), std::ios::trunc);
+    for (const auto& [block, h] : g.chosen) f << std::hex << block << ' ' << std::dec << h << '\n';
+}
+
+double share2(std::uint32_t h) {
+    const double s = static_cast<double>(h) / g.full_h;
+    return s * s;
+}
+
+// The GPU's time a frame at height `h` for the block.
+double predict(const Seen& s, std::uint32_t h, double now_ms, std::uint32_t now_h) {
+    if (s.gpu_ms.size() >= 2) {
+        const auto lo = s.gpu_ms.begin();
+        const auto hi = std::prev(s.gpu_ms.end());
+        if (hi->first - lo->first >= 3 * kStep) {
+            const double v = (hi->second - lo->second) / (share2(hi->first) - share2(lo->first));
+            const double fixed = hi->second - v * share2(hi->first);
+            if (v > 0 && fixed > 0) {
+                // Anchored on now's reading: the scene moves; the split holds.
+                const double scale = now_ms / (fixed + v * share2(now_h));
+                return scale * (fixed + v * share2(h));
+            }
+        }
+    }
+    const double at_full = now_ms / (kFixedShare + (1.0 - kFixedShare) * share2(now_h));
+    return at_full * (kFixedShare + (1.0 - kFixedShare) * share2(h));
+}
+
+std::uint32_t best_height(const Seen& s, double now_ms, std::uint32_t now_h, double headroom = kHeadroom) {
+    const double budget = 1000.0 / g.target * headroom;
+    for (std::uint32_t h = g.full_h; h > g.min_h; h -= std::min<std::uint32_t>(kStep, h - g.min_h))
+        if (predict(s, h, now_ms, now_h) <= budget) return h;
+    return g.min_h;
+}
+
+std::uint32_t snap(std::uint32_t h) {
+    if (h >= g.full_h) return g.full_h;
+    h = std::max(g.min_h, h / kStep * kStep);
+    return h;
+}
+
+void apply(std::uint32_t h, const char* why) {
+    h = snap(h);
+    if (h == g.h) return;
+    if (h > g.h) {
+        g.since_up = 0;
+        g.up_from = g.h;
+    } else if (g.since_up < kTried && g.up_from && h < g.h) {
+        // The move up did not hold: that height is the block's ceiling for a while.
+        Seen& s = g.seen[g.block];
+        s.ceiling = g.h;
+        s.ceiling_left = kCeilingWindows;
+        g.since_up = 1 << 20;
+    }
+    host_log("dynamic resolution: the 3D from %u to %u lines (%s)", g.h, h, why);
+    g.h = h;
+    g_dyn_h.store(h >= g.full_h ? 0 : h, std::memory_order_relaxed);
+    live_resolution_rebuild();
+    g.settle = 2;
+    g.quiet = kQuiet;
+    g.over = g.up = 0;
+}
+
+void tick(std::uint64_t flip) {
+    static const double target = [] {
+        const char* e = std::getenv("BBHOST_DYNAMIC_RES");
+        return e ? std::atof(e) : 60.0;
+    }();
+    if (target < 20.0 || !g_ready.load(std::memory_order_acquire) || scene_look_scale() || !live_resolution_available()) return;
+    g.target = target;
+    // The Resolution's height (fitted to the output's shape) is the top; the floor 1080 lines or below it.
+    {
+        RenderScale now;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            now = g_now;
+        }
+        std::uint32_t full_h = now.output_h;
+        int res_w = 0, res_h = 0;
+        if (host_opt_resolution(&res_w, &res_h) && res_w > 0 && res_h > 0 &&
+            static_cast<std::uint64_t>(res_w) * static_cast<std::uint32_t>(res_h) < static_cast<std::uint64_t>(now.output_w) * now.output_h)
+            full_h = static_cast<std::uint32_t>(now.output_h * std::min(static_cast<double>(res_w) / now.output_w, static_cast<double>(res_h) / now.output_h)) & ~3u;
+        static const std::uint32_t min_wanted = [] {
+            const char* e = std::getenv("BBHOST_DYNAMIC_RES_MIN");
+            return e ? static_cast<std::uint32_t>(std::atoi(e)) : 1080u;
+        }();
+        if (!full_h) return;
+        if (full_h != g.full_h) {
+            g.full_h = full_h;
+            g.h = g.h ? std::min(g.h, full_h) : full_h;
+        }
+        g.min_h = std::min(full_h, std::max<std::uint32_t>(min_wanted, 360));
+    }
+    if (!g.file_read) read_file();
+    const auto now = std::chrono::steady_clock::now();
+    const double interval_ms = g.last_t.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(now - g.last_t).count() : 0;
+    g.last_t = now;
+    const double budget_ms = 1000.0 / target;
+    if (interval_ms > budget_ms * 1.08) ++g.late;
+    if (interval_ms > 50.0) ++g.hitch;
+
+    const bool in_world = loading_in_world() && !loading_screen_up();
+    std::uint32_t block = 0;
+    if (in_world && world_player_block(&block) && (!g.in_world || block != g.block)) {
+        const bool entering = !g.in_world;
+        g.block = block;
+        if (entering) {
+            const auto it = g.chosen.find(block);
+            if (it != g.chosen.end()) apply(it->second, "the height learnt for this map block, as it comes in");
+            g.settle = std::max(g.settle, 2);
+        }
+    }
+    g.in_world = in_world;
+
+    if (!g.window_flip || flip < g.window_flip || !in_world) {
+        g.window_flip = flip;
+        g.window_t = now;
+        g.busy_ns = host_gpu_busy().busy_ns;
+        g.late = g.hitch = 0;
+        return;
+    }
+    if (flip - g.window_flip < kWindow) return;
+    const GpuBusy b = host_gpu_busy();
+    const double frames = static_cast<double>(flip - g.window_flip);
+    const double wall_ms = std::chrono::duration<double, std::milli>(now - g.window_t).count() / frames;
+    const double gpu_ms = b.on ? static_cast<double>(b.busy_ns - g.busy_ns) / 1e6 / frames : wall_ms;
+    const std::uint32_t late = g.late, hitch = g.hitch;
+    g.window_flip = flip;
+    g.window_t = now;
+    g.busy_ns = b.busy_ns;
+    g.late = g.hitch = 0;
+    if (g.quiet > 0) --g.quiet;
+    if (g.since_up < (1 << 20)) ++g.since_up;
+    if (g.settle > 0 || hitch) {  // a rebuild, a load, a hitch of the game's own: not the GPU's steady cost
+        if (g.settle > 0) --g.settle;
+        return;
+    }
+    Seen& seen = g.seen[g.block];
+    double& m = seen.gpu_ms[g.h];
+    m = m > 0 ? m * 0.7 + gpu_ms * 0.3 : gpu_ms;
+    const std::uint32_t want = snap(best_height(seen, m, g.h));
+    std::uint32_t want_up = snap(best_height(seen, m, g.h, kUpHeadroom));
+    if (seen.ceiling_left > 0 && --seen.ceiling_left == 0) seen.ceiling = 0;
+    if (seen.ceiling && want_up >= seen.ceiling) want_up = seen.ceiling - kStep;
+    // Over: the GPU itself past the interval (late frames with the GPU well under it are the CPU's; a smaller 3D
+    // would not help them).
+    const bool over = gpu_ms > budget_ms * kOver || (late >= 3 && gpu_ms > budget_ms * kOverLate);
+    g.over = over ? g.over + 1 : 0;
+    g.up = want_up >= g.h + 2 * kStep && !over ? g.up + 1 : std::max(0, g.up - 2);
+    host_log("dynamic resolution: %u lines, GPU %.2f ms a frame (smoothed %.2f), frame %.2f, %u late of %.0f; block %08x fits %u, up to %u%s",
+             g.h, gpu_ms, m, wall_ms, late, frames, g.block, want, want_up, seen.ceiling ? " (under a height that did not hold)" : "");
+    if (g.over >= 2 && g.h > g.min_h) {
+        apply(std::min(want, g.h - kStep), "the GPU over the interval");
+    } else if (g.up >= kUpWindows && g.quiet == 0 && want_up > g.h) {
+        apply(want_up, "room for more lines");
+    }
+    if (g.chosen[g.block] != g.h) {
+        g.chosen[g.block] = g.h;
+        write_file();
+    }
+}
+
+}  // namespace dynres
+
+std::uint32_t render_scale_dynamic_height() { return dynres::g.h && dynres::g.h < dynres::g.full_h ? dynres::g.h : 0; }
+
+void dynamic_resolution(std::uint64_t flip) { dynres::tick(flip); }
+
 void render_scale_flip(std::uint64_t flip) {
+    dynamic_resolution(flip);
     std::size_t kept = 0;
     for (const OldBack& o : g_old_back) {
         if (flip >= o.flip + 3)

@@ -1,0 +1,62 @@
+#version 450
+// The 3D brought up to the output size, edge-adaptively (host/spatial_scale.cpp): FSR 1's EASU - AMD's, fsr1/, MIT -
+// over the scene YEBIS's copy would otherwise stretch bilinearly (Upscaling Off at a Resolution below the window's,
+// engine/render_scale.cpp), which left the 3D soft and its edges stepped.
+// The scene is HDR light (RGBA16F), where EASU expects a perceptual picture: its taps go in as (about) their square
+// roots and the result goes back, so the edge tests - and the clamp to the taps' own range, the filter's ring guard -
+// work on what the eye sees, in the dark a Bloodborne street is, not on the light of a lamp. The square root is the
+// float's bits halved (a mantissa-linear approximation, within 4%) and its inverse the bits doubled: integer
+// arithmetic, exact to the bit, so a flat area comes out as it went in. The alpha is the scene's, brought up
+// bilinearly. (The taps read from a tile in shared memory instead of textureGather was slower, 0.85 ms against 0.74 on
+// an RX 580 at 2560x1440: the pass is bound by EASU's arithmetic, not by the texture units.)
+// Compiled offline (tools/build_shaders.sh) into spatial_scale.spv.h.
+#extension GL_GOOGLE_include_directive : enable
+
+layout(push_constant) uniform Constants {
+    uvec4 con0;
+    uvec4 con1;
+    uvec4 con2;
+    uvec4 con3;
+    uvec4 out_size;  // x, y: the output's width and height
+};
+
+#define A_GPU 1
+#define A_GLSL 1
+#include "fsr1/ffx_a.h"
+
+layout(set = 0, binding = 0) uniform texture2D src_image;
+layout(set = 0, binding = 1) uniform sampler src_sampler;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst_image;
+
+const uint kSqrtBias = 0x1fbd1df5u;
+AF4 perceptual(AF4 v) { return uintBitsToFloat((floatBitsToUint(max(v, AF4(0.0))) >> 1u) + kSqrtBias); }
+AF3 linear_light(AF3 v) { return uintBitsToFloat((floatBitsToUint(v) - kSqrtBias) << 1u); }
+
+#define FSR_EASU_F 1
+AF4 FsrEasuRF(AF2 p) { return perceptual(textureGather(sampler2D(src_image, src_sampler), p, 0)); }
+AF4 FsrEasuGF(AF2 p) { return perceptual(textureGather(sampler2D(src_image, src_sampler), p, 1)); }
+AF4 FsrEasuBF(AF2 p) { return perceptual(textureGather(sampler2D(src_image, src_sampler), p, 2)); }
+#include "fsr1/ffx_fsr1.h"
+
+void upscale_pixel(AU2 pos) {
+    if (pos.x >= out_size.x || pos.y >= out_size.y) return;
+    AF3 c;
+    FsrEasuF(c, pos, con0, con1, con2, con3);
+    c = linear_light(c);
+    const AF2 uv = (AF2(pos) + AF2(0.5)) / AF2(out_size.xy);
+    const AF1 a = textureLod(sampler2D(src_image, src_sampler), uv, 0.0).a;
+    imageStore(dst_image, ASU2(pos), AF4(c, a));
+}
+
+layout(local_size_x = 64) in;
+void main() {
+    // Each group fills a 16x16 tile, 8x8 at a time, in AMD's swizzle.
+    AU2 gxy = ARmp8x8(gl_LocalInvocationID.x) + AU2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+    upscale_pixel(gxy);
+    gxy.x += 8u;
+    upscale_pixel(gxy);
+    gxy.y += 8u;
+    upscale_pixel(gxy);
+    gxy.x -= 8u;
+    upscale_pixel(gxy);
+}

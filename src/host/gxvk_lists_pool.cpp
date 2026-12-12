@@ -720,6 +720,7 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
     gpu_at = b.busy_ns;
     w.cap_fps = cap_fps;
     w.loading = win_loading;
+    w.discrete = !host_gpu_integrated();
     const double fps = static_cast<double>(frames) * 1e9 / span;
     w.fps = fps;
     cp_at = cp_now;

@@ -2702,6 +2702,11 @@ void invalidate_rt_views(std::uint64_t base);
 // not managed or already there. `discard`: its contents are not wanted (a
 // clear of all of it follows).
 void rt_set_layout_locked(RtImage& r, VkImageLayout want, bool discard = false);
+// The 3D at the render size brought up to the output size by an edge-adaptive compute pass (spatial_scale.cpp), for YEBIS's
+// copy to sample in the scene's place when no upscaler runs: the view of the picture (GENERAL), or null when it cannot be made
+// (the copy then stretches the scene itself). BBHOST_SPATIAL_SCALE=0: never.
+bool spatial_scale_wanted();
+VkImageView spatial_scale_locked(RtImage& scene, std::uint32_t out_w, std::uint32_t out_h);
 // The same for a VkImage when it is a managed target's (diagnostic readbacks
 // that know the image alone).
 void rt_image_layout_general_locked(VkImage image);

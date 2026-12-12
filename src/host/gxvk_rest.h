@@ -146,6 +146,11 @@ namespace gxvk_rest {
 constexpr double kRestSlack = 0.15;  // the limiter's wait, as a share of a window, that counts toward a rest at a cap
 constexpr double kWakeSlack = 0.08;  // under it the cap no longer holds the frame
 constexpr double kWakeCp = 0.85;     // the command processor busy this share of a window ends a rest at a cap
+// ... and busy this share with the pool working, none begins on a graphics card of its own (Window::discrete): resting
+// hands it the pool's draws on top, and the frame that comes in heavier then misses the cap - an RX 580 at 1440p with an
+// i3-10105F at Central Yharnam's crowd, 60 cap: rested at 86% busy, then 52.9-57 fps for a second at a time until the
+// wake, the GPU idling under 70%. On an integrated GPU a GPU-bound frame rests it as ever: the CPU's power is the GPU's.
+constexpr double kRestCp = 0.40;  // (working, the pool takes about half its draws: resting there, 47% became 99-100%)
 constexpr double kSaturated = 0.92;  // ... and this share over three windows' medians, however long the limiter waits
 constexpr double kWorkHeld = 0.20;   // the main loop held back by the command processor this share (the median of six windows)
 constexpr double kFar = 0.85;        // a frame under this share of its cap: no cap holds it, however the limiter waits
@@ -200,6 +205,7 @@ struct State {
     Event event = kEvNone;
     bool held_ask = false;            // the ask under way began with the game held back (kHeavier)
     int quiet = 0;                    // windows in a row with the cap holding the frame (working)
+    int cp_hot = 0;                   // resting on a card of its own: windows in a row with the command processor busy kWakeCp
     int near = 0;                     // ... and with the frame at its cap or nearly (the limiter waiting kWakeSlack or more)
     int gpu_bound = 0;                // windows in a row GPU-bound
     int settle = kSkip;               // the state's own windows (outside an experiment) start after this many more
@@ -252,6 +258,7 @@ struct Window {
     double slack = 0, cp = 0, held = 0, gpu = -1, fps = 0;
     float cap_fps = 0;
     bool loading = false;
+    bool discrete = false;  // a graphics card of its own (not sharing the CPU's power): kRestCp holds
 };
 
 enum Step { kStay, kRest, kWake };
@@ -441,9 +448,10 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
     s.gpu_bound = w.gpu >= kGpuBound ? s.gpu_bound + 1 : 0;
     keep(s.gpu_last, s.gpu_last_n, kCapWindows, w.gpu);
     const bool gpu_bound = s.gpu_bound >= kQuietWindows;
+    const bool cp_room = !(w.discrete && w.cp >= kRestCp);  // a rest at a cap may begin (kRestCp)
     if (!s.resting) {
-        s.quiet = capped ? s.quiet + 1 : 0;
-        s.near = at_cap ? s.near + 1 : 0;
+        s.quiet = capped && cp_room ? s.quiet + 1 : 0;
+        s.near = at_cap && cp_room ? s.near + 1 : 0;
         if (s.gpu_bound) keep(s.gpu_work, s.gpu_work_n, kQuietWindows, w.fps);
         else s.gpu_work_n = 0;
         if (s.quiet >= kQuietWindows && now >= s.allowed_at) {
@@ -453,7 +461,7 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         }
         // GPU-bound: a rest - where no cap holds the frame, not before the time a costly one set (the place's experiments
         // run meanwhile); at a cap as ever.
-        if (gpu_bound && (limited || now >= s.gpu_allowed_at)) {
+        if (gpu_bound && cp_room && (limited || now >= s.gpu_allowed_at)) {
             no_experiment(s);
             s.event = kEvGpuRest;
             const Step r = rest(s, kWhyGpu, now);
@@ -515,6 +523,16 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         phase(s, kProbeRest);
         s.event = kEvProbe;
         return rest(s, kWhyProbe, now);
+    }
+    // On a graphics card of its own a rest at a cap or a GPU-bound one ends with the command processor busy kWakeCp two
+    // windows in a row, whatever the limiter waits or the GPU is busy: the pool's CPU time is no GPU's power there, and
+    // the command processor near a core's whole time holds the frame back next (the RX 580 at Central Yharnam's crowd,
+    // 1440p: a rest from the title went on 15 s at 85-95% busy, the frame at 55-59 fps). No rest begins again until it is
+    // under kRestCp.
+    s.cp_hot = w.discrete && w.cp >= kWakeCp && (s.why == kWhyCap || s.why == kWhyGpu) ? s.cp_hot + 1 : 0;
+    if (s.cp_hot >= kQuietWindows) {
+        s.cp_hot = 0;
+        return cap_wake(s, now);
     }
     if (s.why == kWhyNear) {
         // A trial near the cap: past the switch's windows, the counted ones would keep a rest at the cap (their medians)

@@ -938,6 +938,33 @@ int main() {
             }
         }
     }
+    // A graphics card of its own (Window::discrete): with the command processor busy 40% or more working, neither the
+    // cap nor a GPU-bound frame at the cap rests the pool (the RX 580 at Central Yharnam's crowd: rested at 86%, then
+    // missed the 60 cap); under it the cap rests it as on an integrated GPU.
+    {
+        State s;
+        for (int k = 0; k < 20; ++k) {
+            gxvk_rest::Window w = win(0.30, 60.0f, 0.86);
+            w.discrete = true;
+            check(step(s, w, t += kWin) == kStay && !s.resting, "rested at the cap, the command processor busy 86% (discrete)", k);
+        }
+        for (int k = 0; k < 20; ++k) {
+            gxvk_rest::Window w = win(0.10, 60.0f, 0.86, 0.0, 0.95);
+            w.discrete = true;
+            check(step(s, w, t += kWin) == kStay && !s.resting, "rested GPU-bound at the cap, the command processor busy 86% (discrete)", k);
+        }
+        State q;
+        gxvk_rest::Window w = win(0.30, 60.0f, 0.30);
+        w.discrete = true;
+        check(step(q, w, t += kWin) == kStay && step(q, w, t += kWin) == kRest && q.why == gxvk_rest::kWhyCap,
+              "no rest at the cap, the command processor busy 30% (discrete)", 0);
+        // Resting there, the command processor busy 90% two windows in a row wakes it (the limiter still waiting, the GPU
+        // busy 95%); one window does not.
+        gxvk_rest::Window hot = win(0.30, 60.0f, 0.90, 0.0, 0.95);
+        hot.discrete = true;
+        check(step(q, hot, t += kWin) == kStay && q.resting, "woken after one window at 90% (discrete)", 0);
+        check(step(q, hot, t += kWin) == kWake && !q.resting && q.event == gxvk_rest::kEvCapWake, "not woken at 90% twice (discrete)", 1);
+    }
     if (g_failures) {
         std::printf("gxvk_rest_test: %d failures\n", g_failures);
         return 1;

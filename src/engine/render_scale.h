@@ -60,6 +60,9 @@ void render_scale_flip(std::uint64_t flip);
 // The 3D is drawn at a render size smaller than the output now: the sizes in
 // *out when given.
 bool render_scale_on(RenderScale* out = nullptr);
+// Dynamic resolution's height for the 3D now (BBHOST_DYNAMIC_RES), 0 when it holds the Resolution's own or is off:
+// the performance overlay's line.
+std::uint32_t render_scale_dynamic_height();
 
 // HD motion blur's share of the 3D for its velocity map and depth (`shift`
 // right: 2 a quarter, 1 half, 0 full) while a plugin's look draws the 3D

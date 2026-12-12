@@ -16791,6 +16791,90 @@ bool render_blit_display_locked(VkCommandBuffer cmd, std::uint64_t display_va, V
         if (by_fsr) *by_fsr = true;
         return true;
     }
+    // The whole picture - menus, HUD and all - through a bilinear down-and-up at the Resolution's size (Upscaling Off with
+    // a Resolution below the window's), as a console's scaler softens a 1080p picture: BBHOST_SOFT_SCREEN=0 keeps it
+    // sharp. The Resolution's, not the 3D's: dynamic resolution moves the 3D alone (engine/render_scale.cpp).
+    static const bool soft_wanted = [] {
+        const char* e = std::getenv("BBHOST_SOFT_SCREEN");
+        return !(e && e[0] == '0');
+    }();
+    RenderScale soft_rs;
+    int res_w = 0, res_h = 0;
+    if (soft_wanted && host_opt_resolution(&res_w, &res_h) && res_w > 0 && res_h > 0 &&
+        static_cast<std::uint64_t>(res_w) * static_cast<std::uint32_t>(res_h) < static_cast<std::uint64_t>(sw) * sh) {
+        const double k = std::min(static_cast<double>(res_w) / sw, static_cast<double>(res_h) / sh);
+        soft_rs.render_w = std::max<std::uint32_t>(static_cast<std::uint32_t>(sw * k) & ~3u, 4);
+        soft_rs.render_h = std::max<std::uint32_t>(static_cast<std::uint32_t>(sh * k) & ~3u, 4);
+    }
+    if (soft_wanted && !upscaler_method() && soft_rs.render_w && soft_rs.render_w < sw && soft_rs.render_h < sh &&
+        (r.format == VK_FORMAT_R8G8B8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+        static VkImage mid = VK_NULL_HANDLE;
+        static ImageMemory mid_mem;
+        static std::uint32_t mw = 0, mh = 0;
+        static VkFormat mf = VK_FORMAT_UNDEFINED;
+        static bool mid_ready = false;
+        if (!mid || mw != soft_rs.render_w || mh != soft_rs.render_h || mf != r.format) {
+            if (mid) defer_destroy_image(mid, mid_mem);
+            mid = VK_NULL_HANDLE;
+            mid_ready = false;
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = r.format;
+            ici.extent = {soft_rs.render_w, soft_rs.render_h, 1};
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(g.device, &ici, nullptr, &mid) == VK_SUCCESS) {
+                VkMemoryRequirements req{};
+                vkGetImageMemoryRequirements(g.device, mid, &req);
+                if (image_memory_alloc(req, mid_mem, true)) {
+                    vkBindImageMemory(g.device, mid, mid_mem.memory, mid_mem.offset);
+                    mw = soft_rs.render_w;
+                    mh = soft_rs.render_h;
+                    mf = r.format;
+                } else {
+                    vkDestroyImage(g.device, mid, nullptr);
+                    mid = VK_NULL_HANDLE;
+                }
+            } else {
+                mid = VK_NULL_HANDLE;
+            }
+        }
+        if (mid) {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.oldLayout = mid_ready ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = mid;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            mid_ready = true;
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            VkImageBlit down{};
+            down.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            down.srcOffsets[0] = {static_cast<int32_t>(x0), static_cast<int32_t>(y0), 0};
+            down.srcOffsets[1] = {static_cast<int32_t>(x0 + sw), static_cast<int32_t>(y0 + sh), 1};
+            down.dstSubresource = down.srcSubresource;
+            down.dstOffsets[1] = {static_cast<int32_t>(mw), static_cast<int32_t>(mh), 1};
+            vkCmdBlitImage(cmd, r.image, VK_IMAGE_LAYOUT_GENERAL, mid, VK_IMAGE_LAYOUT_GENERAL, 1, &down, VK_FILTER_LINEAR);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            VkImageBlit up{};
+            up.srcSubresource = down.srcSubresource;
+            up.srcOffsets[1] = {static_cast<int32_t>(mw), static_cast<int32_t>(mh), 1};
+            up.dstSubresource = down.srcSubresource;
+            up.dstOffsets[0] = {area.offset.x, area.offset.y, 0};
+            up.dstOffsets[1] = {area.offset.x + static_cast<int32_t>(area.extent.width), area.offset.y + static_cast<int32_t>(area.extent.height), 1};
+            vkCmdBlitImage(cmd, mid, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &up, VK_FILTER_LINEAR);
+            return true;
+        }
+    }
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.srcOffsets[0] = {static_cast<int32_t>(x0), static_cast<int32_t>(y0), 0};
@@ -25140,6 +25224,28 @@ static bool draw_impl(const GpuDraw& d) {
                 }
             }
             break;
+        }
+    } else if (pl.name == "0b0acf50+ccbf44a6" && s.color[0] && !upscaler_method() && spatial_scale_wanted() && render_scale_on() &&
+               !scene_look_scale()) {
+        // Render scale with no upscaler (Upscaling Off at a Resolution below the window's): the copy would stretch the 3D
+        // bilinearly (stretch_samplers); the picture of an edge-adaptive pass at the output size (spatial_scale.cpp) is
+        // sampled in its place. Its T# stays the scene's, as an upscaler's picture does.
+        RenderScale rs;
+        if (render_scale_on(&rs) && s.color[0]->width == rs.output_w && s.color[0]->height == rs.output_h) {
+            for (StageImages::Image& im : stage_images[1].images) {
+                if (!im.resolved) continue;
+                RtImage* scene = find_render_target(image_base(im));
+                if (!scene || scene->depth || scene->width != rs.render_w || scene->height != rs.render_h) continue;
+                if (part) {
+                    run_part_stop(kRunStopOrder);
+                    return false;
+                }
+                if (const VkImageView picture = spatial_scale_locked(*scene, rs.output_w, rs.output_h)) {
+                    im.view = picture;
+                    im.slot = 0;
+                }
+                break;
+            }
         }
     }
     // The upscaler's mip bias: the camera's draws - the G-buffer, the

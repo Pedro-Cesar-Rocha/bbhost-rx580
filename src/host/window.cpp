@@ -15,6 +15,8 @@
 #include "host/framegen.h"
 #include "host/options.h"
 #include "host/settings.h"
+#include "engine/render_scale.h"
+#include "engine/live_resolution.h"
 #include "host/overlay.h"
 #include "host/plugins.h"
 #include "host/perf_meter.h"
@@ -1033,6 +1035,10 @@ constexpr std::uint64_t kFpsJumpNs = 500'000'000;
 std::atomic<bool> g_fps_on{false};               // the setting, as the overlay last saw it
 std::atomic<std::uint64_t> g_fps_last_ns{0};     // the last frame's start (0: none since the counter came on)
 std::atomic<float> g_fps_avg{0.0f};              // frames a second (0: no period yet)
+// The last frames' intervals in ms, for the FPS counter's frame-time line (a ring; g_ft_n counts every frame).
+constexpr std::uint32_t kFrameTimes = 240;
+std::atomic<float> g_ft[kFrameTimes];
+std::atomic<std::uint32_t> g_ft_n{0};
 std::uint64_t g_fps_jump_ns = 0;                 // when the rate left [avg / 2, 2 avg] (the main loop's thread)
 std::uint32_t g_fps_jump_frames = 0;
 
@@ -1052,6 +1058,11 @@ void host_fps_frame_start() {
     }
     const double dt = static_cast<double>(now - last) * 1e-9;
     const double inst = 1.0 / dt;
+    {
+        const std::uint32_t n = g_ft_n.load(std::memory_order_relaxed);
+        g_ft[n % kFrameTimes].store(static_cast<float>(dt * 1000.0), std::memory_order_relaxed);
+        g_ft_n.store(n + 1, std::memory_order_release);
+    }
     double avg = g_fps_avg.load(std::memory_order_relaxed);
     if (avg <= 0.0) {
         avg = inst;
@@ -3188,6 +3199,59 @@ bool host_window_pump() {
     }
     // The top right's next line: below the FPS counter when it is on.
     float corner_y = fps_on ? 14.0f + 24.0f * 0.8f + 16.0f : 14.0f;
+    if (fps_on) {
+        // Under it: the size the 3D is drawn at now (dynamic resolution moves it, engine/render_scale.h), the last
+        // frames' time as a line - flat is even pacing - against the frame rate's interval, and their worst.
+        float dw = 0.0f;
+        {
+            std::lock_guard<std::mutex> ml(g_mouse_mu);
+            dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
+        }
+        const std::uint32_t n = g_ft_n.load(std::memory_order_acquire);
+        const std::uint32_t count = std::min(n, kFrameTimes);
+        float worst = 0.0f, sum = 0.0f;
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const float v = g_ft[(n - 1 - k) % kFrameTimes].load(std::memory_order_relaxed);
+            worst = std::max(worst, v);
+            sum += v;
+        }
+        const float mean = count ? sum / static_cast<float>(count) : 0.0f;
+        char text[96];
+        RenderScale rs;
+        unsigned ow = 0, oh = 0;
+        live_resolution_current(&ow, &oh);
+        if (render_scale_on(&rs))
+            std::snprintf(text, sizeof(text), "3D %ux%u%s  %.1f ms  max %.1f", rs.render_w, rs.render_h,
+                          render_scale_dynamic_height() ? " (dynamic)" : "", mean, worst);
+        else if (ow && oh)
+            std::snprintf(text, sizeof(text), "3D %ux%u  %.1f ms  max %.1f", ow, oh, mean, worst);
+        else
+            std::snprintf(text, sizeof(text), "%.1f ms  max %.1f", mean, worst);
+        const float scale = 0.8f, gw = static_cast<float>(kFrameTimes), gh = 56.0f;
+        const float tw = host_overlay_text_width(scale, text);
+        const float box_w = std::max(tw, gw);
+        const float x = dw - box_w - 20.0f;
+        float y = corner_y;
+        host_overlay_rect(x - 8.0f, y - 4.0f, box_w + 16.0f, 24.0f * scale + 8.0f + gh + 8.0f, 0x000000a0u);
+        host_overlay_text(dw - tw - 20.0f, y, scale, 0xe6e6e6ffu, text);
+        y += 24.0f * scale + 6.0f;
+        // 0 to 2x the interval top to bottom; the interval's line in the middle.
+        const float fps_now = g_fps_avg.load(std::memory_order_relaxed);
+        const float interval = fps_now > 1.0f ? 1000.0f / std::max(1.0f, std::round(fps_now)) : 16.667f;
+        const float top = 2.0f * interval;
+        const float gx = dw - gw - 20.0f;
+        host_overlay_rect(gx, y + gh * 0.5f, gw, 1.0f, 0x60a0ff70u);
+        float prev_y = -1.0f;
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const float v = g_ft[(n - count + k) % kFrameTimes].load(std::memory_order_relaxed);
+            const float py = y + gh - std::min(v, top) / top * gh;
+            const float lo = prev_y < 0.0f ? py : std::min(prev_y, py), hi = prev_y < 0.0f ? py : std::max(prev_y, py);
+            const std::uint32_t colour = v > interval * 1.5f ? 0xff5050ffu : 0x60ff60ffu;
+            host_overlay_rect(gx + static_cast<float>(gw - count + k), lo - 1.0f, 1.0f, hi - lo + 2.0f, colour);
+            prev_y = py;
+        }
+        corner_y = y + gh + 16.0f;
+    }
     if (host_settings_ref().memory_counter) {
         // The memory counter, below the FPS counter: the video memory the
         // driver counts against bbhost and how much of ours is cache (given

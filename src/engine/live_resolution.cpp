@@ -18,6 +18,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <emmintrin.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -25,9 +26,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -182,6 +185,178 @@ GUEST_ABI std::int64_t yebis_shutdown_call_hook(std::uint64_t, const std::uint64
     g_dead_hi.store(0);
     g_dead_lo.store(0);
     return 1;
+}
+
+// ---- YEBIS's names ----------------------------------------------------------------
+//
+// YEBIS's start (sub_25d2dd0) sets its effects' parameters up by name through
+// sub_107e650 (rdi an object, rdx a name holder whose +8 is the name, r8 0 or
+// -1 for a lookup): the index of the first entry of the object's vector
+// (+0xc8..+0xd0, entries whose +0x28 is their name) with that name, by a
+// strcmp down the vector, or a new entry appended. Its start made 5.0 million
+// of those compares, 85 of the 140 ms a change of size costs (RX 580 host, an
+// i3-10105F). The hook answers a lookup of a name the vector holds from an
+// index of it - the first entry of each name, kept as the vector grows, made
+// again when it shrinks or its first or last entry is another - after a
+// strcmp of the entry it names. A name not in it - half the lookups, each the
+// function appends - goes straight to the append (r9, which the function does
+// not read, set for the stub's own prologue to take that path: past the
+// search, with the registers and stack slots the search leaves); another kind
+// of call runs the function as before. 140 ms a change to 85 on the RX 580's
+// host. BBHOST_YEBIS_NAME_INDEX=0: off; =check: every answer checked against
+// the search the function makes (counted in the change's line).
+constexpr std::uint64_t kNameFind = 0x107e650;
+constexpr std::uint64_t kNameFindAppend = 0x107e6da;  // past the search: a new entry
+constexpr std::uint64_t kStackGuard = 0x57e3be0;      // the stack guard's pointer
+constexpr std::uint8_t kNameFindPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                             0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x78};
+struct NameIndex {
+    std::uint64_t n = 0, first = 0, last = 0;  // entries indexed; the first and last of them
+    std::unordered_map<std::string, std::uint32_t> at;
+};
+std::mutex g_names_mu;
+std::unordered_map<std::uint64_t, NameIndex> g_names;  // by object, under g_names_mu
+std::atomic<std::uint64_t> g_names_hit{0}, g_names_miss{0}, g_names_wrong{0};
+const bool g_names_check = [] {
+    const char* e = std::getenv("BBHOST_YEBIS_NAME_INDEX");
+    return e && std::strcmp(e, "check") == 0;
+}();
+const char* entry_name(std::uint64_t entry) { return entry ? at_<const char*>(entry + 0x28) : nullptr; }
+GUEST_ABI std::int64_t yebis_name_find_hook(std::uint64_t, const std::uint64_t* saved) {
+    const std::uint64_t r8 = saved[1], holder = saved[3], obj = saved[5];  // r9 r8 rcx rdx rsi rdi
+    std::uint64_t& skip = const_cast<std::uint64_t*>(saved)[0];               // r9: 1 - the name is new, append it
+    skip = 0;
+    if ((r8 != 0 && r8 != ~0ull) || !holder || !obj) return 0;
+    const char* const key = at_<const char*>(holder + 8);
+    if (!key) return 0;
+    const std::uint64_t begin = at_<std::uint64_t>(obj + 0xc8), end = at_<std::uint64_t>(obj + 0xd0);
+    if (end < begin || ((end - begin) & 7)) return 0;
+    const std::uint64_t size = (end - begin) / 8;
+    std::lock_guard<std::mutex> lk(g_names_mu);
+    NameIndex& ix = g_names[obj];
+    if (size < ix.n || (ix.n && (at_<std::uint64_t>(begin) != ix.first || at_<std::uint64_t>(begin + (ix.n - 1) * 8) != ix.last))) ix = NameIndex{};
+    for (std::uint64_t k = ix.n; k < size; ++k)
+        if (const char* name = entry_name(at_<std::uint64_t>(begin + k * 8))) ix.at.emplace(name, static_cast<std::uint32_t>(k));
+    ix.n = size;
+    ix.first = size ? at_<std::uint64_t>(begin) : 0;
+    ix.last = size ? at_<std::uint64_t>(begin + (size - 1) * 8) : 0;
+    const auto it = ix.at.find(key);
+    if (g_names_check) {  // the function's own search: the first entry with the name
+        std::int64_t first = -1;
+        for (std::uint64_t k = 0; k < size && first < 0; ++k)
+            if (const char* name = entry_name(at_<std::uint64_t>(begin + k * 8)); name && std::strcmp(name, key) == 0) first = static_cast<std::int64_t>(k);
+        if (first != (it == ix.at.end() ? -1 : static_cast<std::int64_t>(it->second))) g_names_wrong.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (it == ix.at.end()) {
+        g_names_miss.fetch_add(1, std::memory_order_relaxed);
+        skip = 1;
+        return 0;
+    }
+    const char* const name = entry_name(at_<std::uint64_t>(begin + static_cast<std::uint64_t>(it->second) * 8));
+    if (!name || std::strcmp(name, key) != 0) {  // renamed under the index: start it again, and let the function look
+        ix = NameIndex{};
+        g_names_miss.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    g_names_hit.fetch_add(1, std::memory_order_relaxed);
+    const_cast<std::uint64_t*>(saved)[-1] = it->second;  // what the function returns (eax: the index)
+    return 1;
+}
+// YEBIS's start fills its new 256 MiB heap with 0xff (0x25d2e98, `call
+// memset`): 44-50 ms on an i3-10105F, as much on four threads (the memory's
+// write bandwidth). Through here only the pages that do not already hold the
+// byte are written, the scan cut in parts for the hardware threads (four at
+// most): 1-2 thousand pages of 65536 after a change of size, 12 ms. The same
+// bytes as the game's memset.
+constexpr std::uint64_t kYebisHeapFill = 0x25d2e98, kMemsetPlt = 0x2fbe688;
+// A fill that writes only the 4 KiB pages not already holding the byte: a
+// read is cheaper than a write (no line read for ownership first, no write
+// back), and the heap YEBIS gets back is the one its last start filled,
+// mostly untouched since - its targets live on the GPU. Returns the pages
+// written.
+std::uint64_t fill_changed(std::uint8_t* d, int c, std::uint64_t n) {
+    std::uint8_t* const end = d + n;
+    std::uint8_t* a = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(d) + 0xfff) & ~std::uintptr_t{0xfff});
+    if (a > end) a = end;
+    std::memset(d, c, static_cast<std::size_t>(a - d));
+    std::uint8_t* const last = a + ((end - a) & ~std::ptrdiff_t{0xfff});
+    const __m128i v = _mm_set1_epi8(static_cast<char>(c));
+    std::uint64_t written = 0;
+    for (std::uint8_t* p = a; p < last; p += 0x1000) {
+        bool same = true;
+        for (int k = 0; k < 0x1000 && same; k += 128) {
+            const __m128i* q = reinterpret_cast<const __m128i*>(p + k);
+            __m128i m = _mm_and_si128(_mm_cmpeq_epi8(_mm_load_si128(q), v), _mm_cmpeq_epi8(_mm_load_si128(q + 1), v));
+            m = _mm_and_si128(m, _mm_and_si128(_mm_cmpeq_epi8(_mm_load_si128(q + 2), v), _mm_cmpeq_epi8(_mm_load_si128(q + 3), v)));
+            m = _mm_and_si128(m, _mm_and_si128(_mm_cmpeq_epi8(_mm_load_si128(q + 4), v), _mm_cmpeq_epi8(_mm_load_si128(q + 5), v)));
+            m = _mm_and_si128(m, _mm_and_si128(_mm_cmpeq_epi8(_mm_load_si128(q + 6), v), _mm_cmpeq_epi8(_mm_load_si128(q + 7), v)));
+            same = _mm_movemask_epi8(m) == 0xffff;
+        }
+        if (!same) {
+            std::memset(p, c, 0x1000);
+            ++written;
+        }
+    }
+    std::memset(last, c, static_cast<std::size_t>(end - last));
+    return written;
+}
+std::atomic<std::uint64_t> g_fill_pages{0}, g_fill_total{0};
+GUEST_ABI std::int64_t yebis_heap_fill_hook(std::uint64_t, const std::uint64_t* saved) {
+    auto* const d = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(saved[5]));  // rdi
+    const int c = static_cast<int>(saved[4]);                                                // esi
+    const std::uint64_t n = saved[3];                                                        // rdx
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned parts = n >= (16ull << 20) ? std::min(4u, hw) : 1u;
+    if (parts <= 1) {
+        std::memset(d, c, n);
+        return 1;
+    }
+    const std::uint64_t step = (n / parts + 0xfff) & ~0xfffull;
+    std::vector<std::thread> helpers;
+    std::atomic<std::uint64_t> pages{0};
+    for (unsigned k = 1; k < parts; ++k) {
+        const std::uint64_t at = step * k;
+        if (at >= n) break;
+        helpers.emplace_back([=, &pages] { pages.fetch_add(fill_changed(d + at, c, std::min(step, n - at))); });
+    }
+    pages.fetch_add(fill_changed(d, c, std::min(step, n)));
+    for (std::thread& t : helpers) t.join();
+    g_fill_pages.store(pages.load());
+    g_fill_total.store(n >> 12);
+    return 1;
+}
+
+void install_yebis_start(ElfImage* image) {
+    if (!engine_call_site_hook(image, guest(kYebisHeapFill), guest(kMemsetPlt), reinterpret_cast<void*>(&yebis_heap_fill_hook)))
+        host_log("resolution: 0x%llx is not YEBIS's heap fill; its start fills the whole heap", static_cast<unsigned long long>(kYebisHeapFill));
+    const char* e = std::getenv("BBHOST_YEBIS_NAME_INDEX");
+    if (e && e[0] == '0') return;
+    // The displaced prologue, then with r9 set the function's own setup up to its search (the stack guard's load
+    // through its slid address) and a jump past the search.
+    std::vector<std::uint8_t> exec(kNameFindPrologue, kNameFindPrologue + sizeof(kNameFindPrologue));
+    const auto put = [&](std::initializer_list<std::uint8_t> b) { exec.insert(exec.end(), b); };
+    const auto put64 = [&](std::uint64_t v) {
+        for (int k = 0; k < 8; ++k) exec.push_back(static_cast<std::uint8_t>(v >> (8 * k)));
+    };
+    put({0x4d, 0x85, 0xc9, 0x74, 0x00});  // test r9, r9; jz (to the stub's jump back: patched below)
+    const std::size_t jz = exec.size() - 1;
+    put({0x4d, 0x89, 0xc4});                          // mov r12, r8
+    put({0x89, 0x8d, 0x74, 0xff, 0xff, 0xff});        // mov [rbp-0x8c], ecx
+    put({0x48, 0x89, 0xd3});                          // mov rbx, rdx
+    put({0x48, 0x89, 0xb5, 0x78, 0xff, 0xff, 0xff});  // mov [rbp-0x88], rsi
+    put({0x49, 0x89, 0xfd});                          // mov r13, rdi
+    put({0x48, 0xb9});                                // movabs rcx, the guard's pointer
+    put64(guest(kStackGuard));
+    put({0x48, 0x8b, 0x09, 0x48, 0x8b, 0x09});        // mov rcx, [rcx]; mov rcx, [rcx]
+    put({0x48, 0x89, 0x4d, 0xd0});                    // mov [rbp-0x30], rcx
+    put({0x4c, 0x8b, 0x7b, 0x08});                    // mov r15, [rbx+8]
+    put({0xff, 0x25, 0x00, 0x00, 0x00, 0x00});        // jmp [rip+0]: the append
+    put64(guest(kNameFindAppend));
+    exec[jz] = static_cast<std::uint8_t>(exec.size() - (jz + 1));
+    if (!engine_prologue_hook_exec(image, guest(kNameFind), kNameFindPrologue, sizeof(kNameFindPrologue), exec.data(), exec.size(),
+                                   reinterpret_cast<void*>(&yebis_name_find_hook)))
+        host_log("resolution: 0x%llx is not YEBIS's lookup by name; a change of size looks names up as the game does",
+                 static_cast<unsigned long long>(kNameFind));
 }
 
 // ---- Scaleform -------------------------------------------------------------------
@@ -1082,6 +1257,10 @@ bool resize(std::uint32_t w, std::uint32_t h) {
              was_w, was_h, w, h,
              static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()),
              scene_target_path(w, h), ctxs, g_ctx_gone.exchange(0), movies, g_dead_frees.load(), (unsigned long long)free_mib, (unsigned long long)largest);
+    host_log("resolution: YEBIS's heap: %llu pages of %llu filled again; its names: %llu found in the index, %llu new (appended without a search)%s",
+             static_cast<unsigned long long>(g_fill_pages.exchange(0)), static_cast<unsigned long long>(g_fill_total.exchange(0)),
+             static_cast<unsigned long long>(g_names_hit.exchange(0)), static_cast<unsigned long long>(g_names_miss.exchange(0)),
+             g_names_check ? (g_names_wrong.exchange(0) ? " - CHECK: answers that differ from the search" : " - checked: every answer the search's") : "");
     return fitted && (w != was_w || h != was_h);
 }
 
@@ -1752,6 +1931,7 @@ bool live_resolution_install(ElfImage* image) {
         host_log("resolution: a hook did not go in; the display buffers are %ux%u but changes wait for the next run", g_display[0], g_display[1]);
         return false;
     }
+    install_yebis_start(image);
     {
         // push rbp; mov rbp, rsp; push r15; push r14; push rbx; push rax; mov r14, rdi; lea rax, [rip -> vtable]
         static const std::uint8_t pro[20] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xfe,
