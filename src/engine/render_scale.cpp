@@ -1001,6 +1001,13 @@ void tick(std::uint64_t flip) {
     ++g.since;
     if (fixed > 0) {
         g.k = std::clamp(static_cast<std::uint32_t>(std::lround(fixed * steps)), 1u, steps);
+        // BBHOST_DRS_SWING=<flips> (a test, with BBHOST_DRS_FIXED): a step
+        // down and back every that many flips, to see a change on screen.
+        static const long swing = [] {
+            const char* e = std::getenv("BBHOST_DRS_SWING");
+            return e ? std::atol(e) : 0L;
+        }();
+        if (swing > 0 && (flip / static_cast<std::uint64_t>(swing)) % 2 == 1 && g.k > 1) --g.k;
     } else if (kw < static_cast<double>(g.k) - 0.6 && g.k > k_min) {
         g.up = 0;
         if (++g.down >= kDownFrames && g.since >= kDownSpacing) {

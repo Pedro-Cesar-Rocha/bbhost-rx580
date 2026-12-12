@@ -1133,7 +1133,6 @@ std::uint32_t g_cb_ubo_next = 0;
 OwnImage g_cb_hist[2];  // the picture with its view distance, one read and one written, changing places each frame
 int g_cb_read = 0;
 std::uint32_t g_cb_hist_w = 0, g_cb_hist_h = 0;  // the grid the read one holds
-int g_cb_phase = 0;   // the columns the camera's draws are moved onto this frame (render.cpp upscale_checkerboard_shift)
 bool g_cb_ran = false;  // the last frame's rebuild ran (its history good)
 
 VkDescriptorType cb_binding_type(std::uint32_t k) {
@@ -1249,7 +1248,7 @@ bool record_checkerboard(VkCommandBuffer cb, const RtImage& scene, VkImageView d
     pc.motion[19] = static_cast<float>(grid_h);
     pc.grid[0] = static_cast<std::int32_t>(grid_w);
     pc.grid[1] = static_cast<std::int32_t>(grid_h);
-    pc.grid[2] = g_cb_phase;
+    pc.grid[2] = drs_viewport_cb_phase();
     pc.grid[3] = no_history ? 1 : 0;
     pc.hist[0] = static_cast<float>(no_history ? grid_w : g_cb_hist_w);
     pc.hist[1] = static_cast<float>(no_history ? grid_h : g_cb_hist_h);
@@ -1942,7 +1941,7 @@ float upscale_checkerboard_shift() {
         const char* e = std::getenv("BBHOST_CHECKERBOARD_SIGN");
         return e && e[0] == '-' ? -1.0f : 1.0f;
     }();
-    return sign * (g_cb_phase ? -0.25f : 0.25f);
+    return sign * (drs_viewport_cb_phase() ? -0.25f : 0.25f);
 }
 
 bool upscale_motion_on() { return upscaler_method() || drs_viewport_checkerboard() || framegen_active() || render_hooks_want_motion(); }
@@ -2375,7 +2374,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     g_reset = false;
     if (checker) {
         g_cb_ran = true;
-        g_cb_phase ^= 1;  // the other columns next frame
+        drs_viewport_cb_next_phase();  // the other columns next frame
     }
     if (framegen_active()) {
         prepare_frame_generation(cb, depth, depth_layout, jitter_x, jitter_y, c.motion_scale);

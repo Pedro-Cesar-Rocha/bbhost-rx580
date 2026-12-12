@@ -26053,7 +26053,18 @@ static bool draw_impl(const GpuDraw& d) {
     // Dynamic resolution within the targets (host/drs_viewport.h): the part of
     // the scene's targets this draw draws into.
     DrsPart drs_scale;
+    const std::uint64_t drs_key = drs_viewport_key();  // (a list-mode draw's, checked again at its end)
     if (drs_viewport_on()) {
+        // The display buffer's copy of the 2D's target (the HUD and the menus
+        // are drawn into it, over the post chain's picture): that target is
+        // never the 3D's.
+        if (s.rect && s.color[0] && hle_video_is_display_buffer(s.color[0]->base)) {
+            for (const StageImages::Image& im : stage_images[1].images) {
+                if (!im.resolved) continue;
+                const RtImage* t = find_render_target(image_base(im));
+                if (t && t->width == s.color[0]->width && t->height == s.color[0]->height) drs_viewport_ui_image(t->base);
+            }
+        }
         std::uint64_t bases[9] = {};
         std::uint32_t ws[9] = {}, hs[9] = {};
         for (int t = 0; t < 8; ++t) {
@@ -26067,7 +26078,13 @@ static bool draw_impl(const GpuDraw& d) {
             ws[8] = s.depth->width;
             hs[8] = s.depth->height;
         }
-        drs_scale = drs_viewport_draw_scale(bases, ws, hs, 9);
+        // Recorded ahead (a run part's, the list pool's): the parts' table
+        // is left to the command order, and a draw that would change it is
+        // drawn there.
+        const bool ahead = run_part();
+        bool would_change = false;
+        drs_scale = drs_viewport_draw_scale(bases, ws, hs, 9, ahead, &would_change);
+        if (would_change && run_part_stop(kRunStopRare)) return false;
     }
     for (int st = 0; st < 2; ++st) {
         const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
@@ -27981,6 +27998,10 @@ static bool draw_impl(const GpuDraw& d) {
         vp.x += upscale_checkerboard_shift();
         drs_viewport_note_shift();
     }
+    // A list-mode draw (committed ahead of the command processor): the state
+    // its part and its columns came from, for its splice (~0: it moved during
+    // the draw - drawn in order).
+    if (RunDraw* const lr = t_run_draw; lr && lr->list) lr->list->drs_key = drs_viewport_key() == drs_key ? drs_key : ~0ull;
     // The G-buffer's viewport, the jitter in it: the characters' capture
     // draws their motion through it (upscale_pass.cpp).
     if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) upscale_capture_viewport_locked(vp);
@@ -29195,6 +29216,7 @@ enum SpliceWhy : int {
     kSwCompare,       // splice-compare: drawn in order by design
     kSwSegment,       // stage 4b.2: a segment's builder holds it (its segment not spliced here)
     kSwRested,        // stored while the pool rested at a frame cap (gxvk_lists::resting): never fed
+    kSwDrs,           // committed under another dynamic resolution or checkerboard state (drs_viewport_key)
     kSpliceWhys
 };
 const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed yet", "a run's first draw", "a split since its run's first",
@@ -29202,7 +29224,7 @@ const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed
                                                  "another pass",  "too old",           "a hazard",           "an owed clear",
                                                  "a view",        "a set",             "a home",             "its copies' segment",
                                                  "occlusion",     "other",             "compare",           "held by a segment",
-                                                 "the pool resting"};
+                                                 "the pool resting", "another dynamic resolution"};
 
 struct Segment;
 struct ListCommit {
@@ -29709,7 +29731,9 @@ void lists_commit(std::uint64_t id) {
     t_list_targets = &targets;
     std::memcpy(t_list_names, c.names, sizeof(c.names));
     t_run_draw = &r;
+    t_drs_deps = &c.notes.drs;
     const bool ok = draw_impl(d);
+    t_drs_deps = nullptr;
     lap(kCpDraw);
     t_run_draw = nullptr;
     t_list_targets = nullptr;
@@ -29826,6 +29850,7 @@ bool host_gpu_splice(std::uint64_t id) {
     timer.next(kPhaseDraw);
     if (!g.ok || !g.recording || !t_draw_windows.empty() || !t_given_windows.empty() || !list_config_ok_locked()) return fall(kSwOther);
     if (c.flip + kListMaxAge < hle_video_flip_count()) return fall(kSwOld);
+    if (c.notes.drs_key != drs_viewport_key() || !drs_viewport_deps_hold(c.notes.drs)) return fall(kSwDrs);
     // The run open on this thread: its first draw drawn in order with these
     // names, nothing done in order since, no target made, no fill or clear.
     const RunTargets& m = t_run_targets;
@@ -30279,6 +30304,9 @@ struct Segment {
     RtImage* looked[9] = {};
     std::uint32_t reached = 0;
     std::uint64_t pass_key = 0;
+    std::uint64_t drs_key = 0;  // its members' (drs_viewport_key; ~0 when they differ)
+    bool drs_full = false;
+    std::vector<std::uint64_t> drs_base, drs_bits;  // the parts' entries its members went by (drs_viewport_deps_hold)
     // The members' notes, merged.
     std::vector<std::uint64_t> sampled;
     struct View {
@@ -30644,12 +30672,26 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     std::memcpy(sg.looked, head.looked, sizeof(sg.looked));
     sg.reached = head.reached;
     sg.pass_key = head.notes.pass_key;
+    sg.drs_key = head.notes.drs_key;
+    sg.drs_full = false;
+    sg.drs_base.clear();
+    sg.drs_bits.clear();
     sg.flip = head.flip;
     for (std::uint32_t k = 0; k < n; ++k) {
         const ListCommit& c = all[r.id[m0 + k] & (kListCommits - 1)];
         const ListNotes& ln = c.notes;
         sg.ids[k] = r.id[m0 + k];
         sg.flip = std::min(sg.flip, c.flip);
+        if (ln.drs_key != sg.drs_key) sg.drs_key = ~0ull;
+        sg.drs_full |= ln.drs.full;
+        for (std::uint32_t i = 0; i < ln.drs.n; ++i) {
+            bool noted = false;
+            for (std::size_t j = 0; j < sg.drs_base.size() && !noted; ++j) noted = sg.drs_base[j] == ln.drs.base[i] && sg.drs_bits[j] == ln.drs.bits[i];
+            if (!noted) {
+                sg.drs_base.push_back(ln.drs.base[i]);
+                sg.drs_bits.push_back(ln.drs.bits[i]);
+            }
+        }
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -30922,6 +30964,9 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (g_seg_splice_off) return fall(kSfOff);
     if (!g.ok || !g.recording || !t_draw_windows.empty() || !t_given_windows.empty() || !list_config_ok_locked()) return fall(kSfOther);
     if (sg.flip + kListMaxAge < hle_video_flip_count()) return fall(kSfOld);
+    if (sg.drs_key != drs_viewport_key() || sg.drs_full ||
+        !drs_viewport_deps_hold(sg.drs_base.data(), sg.drs_bits.data(), static_cast<std::uint32_t>(sg.drs_base.size())))
+        return fall(kSfOld);  // (dynamic resolution's state another, or a part it went by: drawn in order)
     // The run open: its first draw drawn (or spliced) with these names, nothing done in order since, its lookups
     // standing, its targets the very objects the members were committed with.
     const RunTargets& m = t_run_targets;

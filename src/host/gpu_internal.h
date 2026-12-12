@@ -13,6 +13,7 @@
 #include "host/list_resolve.h"
 #include "host/cache_rw.h"
 #include "host/gxvk_lists.h"
+#include "host/drs_viewport.h"
 #include "host/stream_ops.h"
 
 #include <vulkan/vulkan.h>
@@ -1505,7 +1506,13 @@ struct ListNotes {
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
     bool formats_ok = false;
     bool full = false;  // more to note than fits: not committed
+    // Dynamic resolution's state it was drawn with (drs_viewport_key; ~0: it
+    // changed during the draw): spliced only while that is the state.
+    std::uint64_t drs_key = 0;
+    DrsDeps drs;  // the parts' table entries it went by (drs_viewport_deps_hold)
     void clear() {
+        drs_key = 0;
+        drs.clear();
         params.n = 0;
         pass_key = 0;
         ncolor = 0;

@@ -22,8 +22,11 @@ const bool g_on = [] {
 std::atomic<std::uint32_t> g_want_bits{0x3f800000u};  // the controller's scale (float bits)
 std::atomic<std::uint32_t> g_now_bits{0x3f800000u};   // latched at a frame's end in command order
 std::atomic<bool> g_want_cb{false}, g_now_cb{false};   // the columns halved (checkerboard rendering), the same way
+std::atomic<int> g_cb_phase{0};
 std::atomic<std::uint32_t> g_scene_w{0}, g_scene_h{0};
 std::atomic<std::uint64_t> g_heap_lo{0}, g_heap_hi{0};
+constexpr int kUi = 8;  // the HUD's and menus' targets (drs_viewport_ui_image)
+std::atomic<std::uint64_t> g_ui[kUi];
 
 float from_bits(std::uint32_t b) {
     float f;
@@ -46,6 +49,24 @@ struct Part {
 std::uint64_t part_bits(DrsPart p) { return static_cast<std::uint64_t>(to_bits(p.x)) | static_cast<std::uint64_t>(to_bits(p.y)) << 32; }
 DrsPart part_of(std::uint64_t b) { return {from_bits(static_cast<std::uint32_t>(b)), from_bits(static_cast<std::uint32_t>(b >> 32))}; }
 Part g_parts[kParts];
+
+void note_dep(std::uint64_t base, std::uint64_t bits) {
+    DrsDeps* const d = t_drs_deps;
+    if (!d || !base) return;
+    for (std::uint32_t k = 0; k < d->n; ++k) {
+        if (d->base[k] == base) {
+            if (d->bits[k] != bits) d->full = true;  // (went by two states of one image: never spliced)
+            return;
+        }
+    }
+    if (d->n == DrsDeps::kMost) {
+        d->full = true;
+        return;
+    }
+    d->base[d->n] = base;
+    d->bits[d->n] = bits;
+    ++d->n;
+}
 
 std::atomic<std::uint64_t> g_scaled_draws{0}, g_mixed_draws{0}, g_scaled_reads{0}, g_scaled_stores{0}, g_shifted_draws{0};
 
@@ -70,6 +91,25 @@ float drs_viewport_scale() { return g_on ? from_bits(g_now_bits.load(std::memory
 
 bool drs_viewport_checkerboard() { return g_on && g_now_cb.load(std::memory_order_relaxed); }
 
+int drs_viewport_cb_phase() { return g_cb_phase.load(std::memory_order_relaxed); }
+void drs_viewport_cb_next_phase() { g_cb_phase.fetch_xor(1, std::memory_order_relaxed); }
+
+std::uint64_t drs_viewport_key() {
+    if (!g_on) return 0;
+    const bool cb = g_now_cb.load(std::memory_order_relaxed);
+    return static_cast<std::uint64_t>(g_now_bits.load(std::memory_order_relaxed)) | (cb ? 1ull << 32 : 0) |
+           (cb && g_cb_phase.load(std::memory_order_relaxed) ? 1ull << 33 : 0);
+}
+
+thread_local DrsDeps* t_drs_deps = nullptr;
+
+bool drs_viewport_deps_hold(const std::uint64_t* base, const std::uint64_t* bits, std::uint32_t n) {
+    for (std::uint32_t k = 0; k < n; ++k) {
+        if (part_bits(drs_viewport_part(base[k])) != bits[k]) return false;
+    }
+    return true;
+}
+
 float drs_viewport_scale_x() { return drs_viewport_scale() * (drs_viewport_checkerboard() ? 0.5f : 1.0f); }
 
 void drs_viewport_scene_size(std::uint32_t w, std::uint32_t h) {
@@ -87,7 +127,25 @@ bool drs_viewport_scene_image(std::uint64_t base, std::uint32_t w, std::uint32_t
     if (w != g_scene_w.load(std::memory_order_relaxed) || h != g_scene_h.load(std::memory_order_relaxed)) return false;
     const std::uint64_t lo = g_heap_lo.load(std::memory_order_relaxed), hi = g_heap_hi.load(std::memory_order_relaxed);
     if (hi && base >= lo && base < hi) return false;  // YEBIS's own: the post chain at the output size
+    for (const auto& u : g_ui) {
+        if (u.load(std::memory_order_relaxed) == base) return false;  // the 2D's
+    }
     return !hle_video_is_display_buffer(base);
+}
+
+void drs_viewport_ui_image(std::uint64_t base) {
+    if (!base) return;
+    for (const auto& u : g_ui) {
+        if (u.load(std::memory_order_relaxed) == base) return;
+    }
+    for (auto& u : g_ui) {
+        std::uint64_t none = 0;
+        if (u.compare_exchange_strong(none, base, std::memory_order_relaxed)) {
+            host_log("drs: 0x%llx is the 2D's (the HUD's and the menus': copied onto the screen), drawn whole", static_cast<unsigned long long>(base));
+            drs_viewport_wrote(base, DrsPart{});
+            return;
+        }
+    }
 }
 
 DrsPart drs_viewport_part(std::uint64_t base) {
@@ -95,9 +153,12 @@ DrsPart drs_viewport_part(std::uint64_t base) {
     for (Part& p : g_parts) {
         if (p.base.load(std::memory_order_relaxed) == base) {
             const std::uint64_t b = p.bits.load(std::memory_order_relaxed);
-            return b ? part_of(b) : DrsPart{};
+            const DrsPart part = b ? part_of(b) : DrsPart{};
+            note_dep(base, part_bits(part));
+            return part;
         }
     }
+    note_dep(base, part_bits(DrsPart{}));
     return {};
 }
 
@@ -123,7 +184,8 @@ void drs_viewport_wrote(std::uint64_t base, DrsPart part) {
                                                                    static_cast<unsigned long long>(base));
 }
 
-DrsPart drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t* ws, const std::uint32_t* hs, int n) {
+DrsPart drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t* ws, const std::uint32_t* hs, int n, bool ahead,
+                                bool* would_change) {
     if (!g_on) return {};
     const DrsPart s{drs_viewport_scale_x(), drs_viewport_scale()};
     int scene = 0, any = 0;
@@ -137,7 +199,14 @@ DrsPart drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t*
     if (scene != any) g_mixed_draws.fetch_add(1, std::memory_order_relaxed);
     if (!d.whole()) g_scaled_draws.fetch_add(1, std::memory_order_relaxed);
     for (int k = 0; k < n; ++k) {
-        if (bases[k] && drs_viewport_scene_image(bases[k], ws[k], hs[k])) drs_viewport_wrote(bases[k], d);
+        if (!bases[k] || !drs_viewport_scene_image(bases[k], ws[k], hs[k])) continue;
+        if (!ahead) {
+            drs_viewport_wrote(bases[k], d);
+        } else if (t_drs_deps) {
+            note_dep(bases[k], part_bits(d));  // the list pool's: spliced only once the command order's table holds it
+        } else if (part_bits(drs_viewport_part(bases[k])) != part_bits(d)) {
+            if (would_change) *would_change = true;  // a run part's: drawn in order
+        }
     }
     return d;
 }

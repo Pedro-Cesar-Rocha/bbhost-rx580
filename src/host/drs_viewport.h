@@ -46,10 +46,44 @@ void drs_viewport_frame_end();
 float drs_viewport_scale();    // this frame's, down
 float drs_viewport_scale_x();  // across: half the scale while checkerboarded
 bool drs_viewport_checkerboard();  // this frame's columns halved
+// Checkerboard rendering's columns this frame (0, 1: the picture's even or
+// odd), moved on by its rebuild (host/upscale_pass.cpp), in command order.
+int drs_viewport_cb_phase();
+void drs_viewport_cb_next_phase();
+// The state a draw takes its part and its columns' move from, as one number:
+// a draw the list pool committed ahead of the command processor (render.cpp,
+// host/gxvk_lists.h) with another is drawn again in order - else a frame
+// after a change draws some of its draws at the last frame's size, its
+// picture read at the new one: a frame or two of a shrunken, edged picture
+// on screen (the flicker of a change).
+std::uint64_t drs_viewport_key();
+// And the parts' table entries such a draw went by (each image it samples, as
+// it was; each target, as the draw leaves it): spliced only while every one
+// stands - a draw ahead of the command order reads the table as the command
+// order has it then, which the draws between may still change. Noted into
+// t_drs_deps while it is set (the list pool's draw, render.cpp lists_commit).
+struct DrsDeps {
+    static constexpr std::uint32_t kMost = 16;
+    std::uint32_t n = 0;
+    bool full = false;  // more than kMost: never spliced
+    std::uint64_t base[kMost] = {};
+    std::uint64_t bits[kMost] = {};
+    void clear() {
+        n = 0;
+        full = false;
+    }
+};
+extern thread_local DrsDeps* t_drs_deps;
+bool drs_viewport_deps_hold(const std::uint64_t* base, const std::uint64_t* bits, std::uint32_t n);
+inline bool drs_viewport_deps_hold(const DrsDeps& d) { return !d.full && drs_viewport_deps_hold(d.base, d.bits, d.n); }
 // The scene's size (its targets'), and YEBIS's heap [lo, hi).
 void drs_viewport_scene_size(std::uint32_t w, std::uint32_t h);
 void drs_viewport_yebis_heap(std::uint64_t lo, std::uint64_t hi);
 bool drs_viewport_scene_image(std::uint64_t base, std::uint32_t w, std::uint32_t h);
+// An image the display buffer's last pass copies onto the screen - the HUD's
+// and the menus' target, which at a Resolution the window's size is the
+// scene's size too: the 2D, never drawn in part (from the next frame).
+void drs_viewport_ui_image(std::uint64_t base);
 // The part a scene image's picture is in, across and down (1: whole), and a
 // write of it.
 struct DrsPart {
@@ -60,8 +94,14 @@ DrsPart drs_viewport_part(std::uint64_t base);
 void drs_viewport_wrote(std::uint64_t base, DrsPart part);
 // A draw into these targets (null bases skipped): the scale its viewport
 // takes - this frame's when every target is a scene image, else 1 - noted as
-// the part each scene target now holds.
-DrsPart drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t* ws, const std::uint32_t* hs, int n);
+// the part each scene target now holds. A draw recorded ahead of the command
+// processor (a run part's or the list pool's: `ahead`) notes nothing - the
+// table is the command order's: the list pool's notes the part it leaves
+// among its t_drs_deps (spliced only where the table holds it already), a run
+// part's is told by `would_change` when the draw in order would change it (it
+// is then drawn in order).
+DrsPart drs_viewport_draw_scale(const std::uint64_t* bases, const std::uint32_t* ws, const std::uint32_t* hs, int n, bool ahead = false,
+                                bool* would_change = nullptr);
 std::string drs_viewport_report();
 
 namespace gpu {
