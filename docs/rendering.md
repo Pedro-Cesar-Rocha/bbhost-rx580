@@ -267,6 +267,14 @@ particles as streaks on such a GPU; `BBHOST_GX_PARTICLES=vs` draws them as
 one vertex stage there, and `BBHOST_GX_PARTICLES=gs` with the geometry stage
 on any device, for comparisons.
 
+Those pipelines are also built with the driver's optimizer off
+(`VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`) on GCN under AMD's own driver:
+upstream saw AMD's 26.5.2 optimizer draw the particles as streaks and a glow
+as a wash, where 22.20.27.09 drew them right, and unoptimized they draw right
+at the same GPU time in the world. `BBHOST_GFX_UNOPTIMIZED=0` turns that off,
+`=particles` turns it on on any device, and `=1` builds every whole graphics
+pipeline unoptimized (a diagnostic, and slower).
+
 A compute shader is lifted against its dispatch's translation and binds
 exactly what that binds - the parameter block with the page table, the images
 and samplers, the particles' counter words - so a dispatch is set up the same
