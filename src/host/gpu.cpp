@@ -4,6 +4,7 @@
 #include "core/portable.h"
 #include "engine/gx_resources.h"
 #include "engine/live_resolution.h"
+#include "host/framegen.h"
 #include "host/drs_viewport.h"
 #include "host/apu_memory.h"
 #include "host/copy_census.h"
@@ -4506,6 +4507,7 @@ bool init_locked() {
     const char* one_queue = std::getenv("BBHOST_VK_QUEUES");
     if (one_queue && one_queue[0] == '1') g.family_queues = 1;
     qci.queueCount = g.family_queues >= 5 ? 5 : g.family_queues >= 2 ? 2 : 1;
+    framegen_note_queues(qci.queueCount == 5);
     qci.pQueuePriorities = prio;
     host_log("gpu: queue family %u (%u queues): %u queue%s, priority 1.0%s", g.family, usable[static_cast<std::size_t>(chosen)].queues,
              qci.queueCount,

@@ -222,6 +222,13 @@ VkQueueInfoFFXAPI queue_info(void* q, std::uint32_t family) {
 
 }  // namespace
 
+namespace {
+std::atomic<bool> g_queues_enough{true};
+}
+
+void framegen_note_queues(bool enough) { g_queues_enough.store(enough, std::memory_order_relaxed); }
+bool framegen_possible() { return g_queues_enough.load(std::memory_order_relaxed); }
+
 bool framegen_wanted() {
     // Live: the presenter asks each time it makes its swapchain, and a change
     // of the setting makes it again (host/options.cpp).

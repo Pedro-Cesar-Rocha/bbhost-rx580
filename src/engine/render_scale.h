@@ -64,6 +64,23 @@ bool render_scale_on(RenderScale* out = nullptr);
 // the performance overlay's line.
 std::uint32_t render_scale_dynamic_height();
 
+// What the 3D is drawn at now, for the performance panel (host/window.cpp):
+// the pixels it shades each frame - dynamic resolution's part, checkerboard
+// rendering's half of the columns - against the scene's and the picture's.
+struct RenderDesc {
+    std::uint32_t output_w = 0, output_h = 0;  // the picture: the Resolution (the HUD, the post chain)
+    std::uint32_t scene_w = 0, scene_h = 0;    // the 3D's targets (an upscaler's render size)
+    std::uint32_t drawn_w = 0, drawn_h = 0;    // what is shaded each frame
+    bool drs = false;                          // dynamic resolution holds a frame rate
+    double drs_target = 0;                     // that frame rate
+    double drs_scale = 1;                      // its scale down now (of the scene's height)
+    double gpu_ms = 0;                         // its reading of the GPU's time a frame (0: none yet)
+    bool checkerboard = false;                 // half the columns each frame, rebuilt
+    bool checkerboard_off = false;             // chosen, but an upscaler runs (they do not combine)
+    int upscaler = 0;                          // host/upscaler.h upscaler_method
+};
+RenderDesc render_scale_describe();
+
 // HD motion blur's share of the 3D for its velocity map and depth (`shift`
 // right: 2 a quarter, 1 half, 0 full) while a plugin's look draws the 3D
 // smaller than the window (host/scene_look.h): the share of a power of two

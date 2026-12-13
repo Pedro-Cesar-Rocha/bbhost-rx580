@@ -9,7 +9,9 @@
 // motion of the camera and the characters (motion_at.glsl, as TAA's), held
 // to the colours of this frame's columns either side; where the history is
 // not that surface (its distance differs: it came out from behind something)
-// or there is none, the two neighbours' mean. This frame's own columns are
+// or there is none, the pair of this frame's pixels around it that agree
+// best - either side, or a diagonal (an edge's own direction: either side's
+// mean draws a slanted edge as two-pixel steps). This frame's own columns are
 // kept as drawn.
 //
 // The picture goes into `picture` (alpha the scene's), and with the view
@@ -96,13 +98,20 @@ void main() {
     const int yu = max(p.y - 1, 0), yd = min(p.y + 1, grid.y - 1);
     const vec4 cl = texelFetch(sampler2D(scene, any_sampler), ivec2(il, p.y), 0);
     const vec4 cr = texelFetch(sampler2D(scene, any_sampler), ivec2(ir, p.y), 0);
-    vec3 lo = min(cl.rgb, cr.rgb), hi = max(cl.rgb, cr.rgb);
-    for (int k = 0; k < 4; ++k) {
-        const vec3 n = texelFetch(sampler2D(scene, any_sampler), ivec2(k < 2 ? il : ir, (k & 1) == 0 ? yu : yd), 0).rgb;
-        lo = min(lo, n);
-        hi = max(hi, n);
-    }
-    const vec4 mean = 0.5 * (cl + cr);
+    const vec3 ul = texelFetch(sampler2D(scene, any_sampler), ivec2(il, yu), 0).rgb;
+    const vec3 dl_ = texelFetch(sampler2D(scene, any_sampler), ivec2(il, yd), 0).rgb;
+    const vec3 ur = texelFetch(sampler2D(scene, any_sampler), ivec2(ir, yu), 0).rgb;
+    const vec3 dr_ = texelFetch(sampler2D(scene, any_sampler), ivec2(ir, yd), 0).rgb;
+    const vec3 lo = min(min(min(cl.rgb, cr.rgb), min(ul, dl_)), min(ur, dr_));
+    const vec3 hi = max(max(max(cl.rgb, cr.rgb), max(ul, dl_)), max(ur, dr_));
+    // The fill without history: the pair across the pixel that differs least
+    // (by luma) - either side, or one diagonal or the other; either side
+    // wins a near tie (a flat area's, a vertical edge's).
+    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    const float ch = abs(dot(cl.rgb - cr.rgb, kLuma)) * 0.8;
+    const float c1 = abs(dot(ul - dr_, kLuma)), c2 = abs(dot(ur - dl_, kLuma));
+    vec4 mean = 0.5 * (cl + cr);
+    if (min(c1, c2) < ch) mean.rgb = c1 <= c2 ? 0.5 * (ul + dr_) : 0.5 * (ur + dl_);
     // The nearer neighbour's depth, for the motion: an edge's foreground
     // carries its own motion over the column between.
     const float rl = texelFetch(sampler2D(depth_plane, any_sampler), ivec2(il, p.y), 0).r;
@@ -128,16 +137,19 @@ void main() {
                 const float other = (left ? dr : dl) + (was - d);
                 const bool same = h.a <= 0.0 || was <= 0.0 || abs(h.a - was) <= was * 0.05 + 0.1 ||
                                   (surface(left ? dr : dl) && abs(h.a - other) <= other * 0.05 + 0.1);
-                // The same surface still (under a quarter of a pixel's
-                // motion): the history as it is - its detail is this
-                // column's own, drawn a frame ago. Moving: held to this
-                // frame's neighbours (what changed with the motion - light,
-                // a particle - follows them), with room for what the two
-                // columns either side miss (a thin line) while it is slow.
+                // Still (under a tenth of a pixel's motion): the history,
+                // with room for the whole span around again either way - its
+                // detail is this column's own, drawn a frame ago - and no
+                // further (what changes with no motion of its own: cloth, a
+                // flame, light, a particle). Moving, by a pixel and more:
+                // held between the columns either side, which no comb of
+                // every other column can come from.
                 const float speed = length(mv);
                 const float still = clamp(1.0 - speed * 0.5, 0.0, 1.0);
-                const vec3 room = (hi - lo) * (0.5 * still) + 0.02 * hi;
-                rgb = !same ? mean.rgb : speed < 0.25 ? h.rgb : clamp(h.rgb, lo - room, hi + room);
+                const float moving = clamp((speed - 0.1) / 0.9, 0.0, 1.0);
+                const vec3 room = hi - lo + 0.05 * hi;
+                rgb = !same ? mean.rgb
+                            : clamp(h.rgb, mix(lo - room, min(cl.rgb, cr.rgb), moving), mix(hi + room, max(cl.rgb, cr.rgb), moving));
             }
         }
     }

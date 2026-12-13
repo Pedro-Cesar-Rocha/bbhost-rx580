@@ -1,4 +1,5 @@
 #include "host/options.h"
+#include "host/framegen.h"
 #include "host/updater.h"
 #include "host/settings.h"
 #include "host/discord_presence.h"
@@ -1226,7 +1227,7 @@ float refresh_hz_now() {
 // as the frame rate holds them (engine/frame_rate.cpp). 0 with it off, or no
 // display that says a rate of 48 Hz or more (headless).
 int fg_limit(bool on) {
-    if (!on) return 0;
+    if (!on || !framegen_possible()) return 0;
     const float hz = refresh_hz_now();
     return hz >= 48.0f ? std::max(30, static_cast<int>(hz / 2.0f)) : 0;
 }

@@ -916,23 +916,33 @@ struct State {
     int n = 0;
 } g;
 
-void tick(std::uint64_t flip) {
-    // Graphics > Dynamic resolution, its target and its lowest resolution
-    // (host/settings.h); BBHOST_DYNAMIC_RES=<fps> (0 off) and
-    // BBHOST_DYNAMIC_RES_MIN=<lines> win over them.
+// Graphics > Dynamic resolution and its target (host/settings.h);
+// BBHOST_DYNAMIC_RES=<fps> (0 off) wins over them. Below 20: off.
+double target_fps() {
     static const char* const env_target = std::getenv("BBHOST_DYNAMIC_RES");
+    const HostSettings& hs = host_settings_ref();
+    return env_target ? std::atof(env_target)
+           : !hs.drs        ? 0.0
+           : hs.drs_target  ? static_cast<double>(hs.drs_target)
+           : hs.frame_cap > 0 ? static_cast<double>(std::min(hs.frame_cap, 240))
+                              : 60.0;
+}
+
+// Graphics > Checkerboard rendering (BBHOST_CHECKERBOARD=0/1 wins).
+bool checkerboard_asked() {
+    static const char* const env_cb = std::getenv("BBHOST_CHECKERBOARD");
+    return env_cb ? env_cb[0] == '1' : host_settings_ref().checkerboard;
+}
+
+void tick(std::uint64_t flip) {
+    // Its lowest resolution: Graphics > Dynamic resolution's, or
+    // BBHOST_DYNAMIC_RES_MIN=<lines>.
     static const char* const env_min = std::getenv("BBHOST_DYNAMIC_RES_MIN");
     const HostSettings& hs = host_settings_ref();
-    const double target = env_target ? std::atof(env_target)
-                          : !hs.drs        ? 0.0
-                          : hs.drs_target  ? static_cast<double>(hs.drs_target)
-                          : hs.frame_cap > 0 ? static_cast<double>(std::min(hs.frame_cap, 240))
-                                             : 60.0;
-    // Graphics > Checkerboard rendering (BBHOST_CHECKERBOARD=0/1 wins): the
-    // columns halved, while no upscaler runs (its own jitter and history
-    // would fight the rebuild's).
-    static const char* const env_cb = std::getenv("BBHOST_CHECKERBOARD");
-    const bool cb = (env_cb ? env_cb[0] == '1' : hs.checkerboard) && !upscaler_method();
+    const double target = target_fps();
+    // Checkerboard rendering: the columns halved, while no upscaler runs (its
+    // own jitter and history would fight the rebuild's).
+    const bool cb = checkerboard_asked() && !upscaler_method();
     // The scene's size: the render size when the scene is decoupled, else the Resolution's.
     std::uint32_t sw = 0, sh = 0;
     {
@@ -1049,6 +1059,44 @@ void tick(std::uint64_t flip) {
 }
 
 }  // namespace drsv
+
+RenderDesc render_scale_describe() {
+    RenderDesc d;
+    unsigned ow = 0, oh = 0;
+    live_resolution_current(&ow, &oh);
+    d.output_w = ow;
+    d.output_h = oh;
+    RenderScale rs;
+    if (render_scale_on(&rs)) {
+        d.output_w = rs.output_w;
+        d.output_h = rs.output_h;
+        d.scene_w = rs.render_w;
+        d.scene_h = rs.render_h;
+    } else {
+        d.scene_w = ow;
+        d.scene_h = oh;
+    }
+    d.upscaler = upscaler_method();
+    d.checkerboard_off = drsv::checkerboard_asked() && d.upscaler != 0;
+    d.drawn_w = d.scene_w;
+    d.drawn_h = d.scene_h;
+    if (drs_viewport_on()) {
+        const double target = drsv::target_fps();
+        d.drs = target >= 20.0;
+        d.drs_target = d.drs ? target : 0.0;
+        d.drs_scale = drs_viewport_scale();
+        d.gpu_ms = d.drs ? drsv::g.gpu : 0.0;
+        d.checkerboard = drs_viewport_checkerboard();
+        d.drawn_w = static_cast<std::uint32_t>(std::lround(d.scene_w * static_cast<double>(drs_viewport_scale_x())));
+        d.drawn_h = static_cast<std::uint32_t>(std::lround(d.scene_h * d.drs_scale));
+    } else if (const std::uint32_t h = render_scale_dynamic_height(); h && d.scene_h) {
+        d.drs = true;
+        d.drs_scale = static_cast<double>(h) / d.scene_h;
+        d.drawn_w = static_cast<std::uint32_t>(std::lround(d.scene_w * d.drs_scale));
+        d.drawn_h = h;
+    }
+    return d;
+}
 
 std::uint32_t render_scale_dynamic_height() {
     if (drs_viewport_on()) {

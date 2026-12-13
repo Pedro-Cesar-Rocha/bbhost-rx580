@@ -29,6 +29,12 @@
 // The setting asks for it (read once, as the presenter starts) and the runtime
 // loaded. False keeps the presenter's own swapchain.
 bool framegen_wanted();
+// Whether this device can generate frames at all: its queue family has the
+// five queues AMD's swapchain needs (host/gpu.cpp notes it). True before the
+// device is made (the setup window). False: Frame generation on changes
+// nothing, and the frame rate is not held to half the display's for it.
+void framegen_note_queues(bool enough);
+bool framegen_possible();
 // AMD's swapchain from `sci` (its oldSwapchain ignored: a swapchain there is
 // first destroyed with framegen_destroy_swapchain), presenting on `game_queue`
 // - the presenter's own - with `fg_queues` (present, image acquire, async

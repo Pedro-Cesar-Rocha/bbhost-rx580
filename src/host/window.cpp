@@ -25,6 +25,7 @@
 #include "host/audio.h"
 #include "host/foreign_hooks.h"
 #include "host/gpu.h"
+#include "host/upscaler.h"
 #include "host/slow_calls.h"
 #include "log.h"
 #if !defined(_WIN32)
@@ -40,6 +41,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <condition_variable>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -3130,211 +3132,278 @@ bool host_window_pump() {
         }
         plugins_draw_screen_shapes(dw, dh);
     }
-    // The FPS counter, top right, under everything else the overlay draws: the
-    // game's frame rate (host_fps_frame_start's average), refreshed three
-    // times a second - every frame, it flickers between neighbours and cannot
-    // be read. A game that has made no frame for half a second reads what that
-    // wait comes to, not its last rate.
-    const bool fps_on = host_settings_ref().fps_counter;
+    // The performance panel, top right, under everything else the overlay
+    // draws: one box, its rows by what is on (host/settings.h). The FPS
+    // counter's (fps_counter): the game's frame rate (host_fps_frame_start's
+    // average) and frame time, its 1% low and worst frame over the last 240
+    // frames and their line - flat is even pacing - against the frame rate's
+    // interval, the GPU's load (our work's, host/gpu_busy.cpp: Task Manager's
+    // GPU column cannot say it on AMD's driver) and its time a frame, and what
+    // the 3D is shaded at each frame - dynamic resolution's part and
+    // checkerboard rendering's half of the columns (engine/render_scale.h
+    // render_scale_describe) - beside the picture's size. The memory
+    // counter's (memory_counter) and the performance meter's (perf_overlay)
+    // rows below. Numbers refreshed three times a second - every frame, they
+    // flicker between neighbours and cannot be read. A game that has made no
+    // frame for half a second reads what that wait comes to, not its last rate.
+    const HostSettings& hs_panel = host_settings_ref();
+    const bool fps_on = hs_panel.fps_counter;
     g_fps_on.store(fps_on, std::memory_order_relaxed);
-    if (fps_on) {
+    float corner_y = 14.0f;
+    {
+        struct PanelRow {
+            const char* label;
+            char value[112];
+            std::uint32_t colour;
+        };
+        static PanelRow rows[12];
+        int nrows = 0;
+        const auto add_row = [&](const char* label, std::uint32_t colour) -> char* {
+            PanelRow& r = rows[nrows++];
+            r.label = label;
+            r.colour = colour;
+            r.value[0] = '\0';
+            return r.value;
+        };
+        constexpr std::uint32_t kWhite = 0xe6e6e6ffu, kDim = 0x9a9a9affu, kGood = 0x80e080ffu, kWarn = 0xffd060ffu, kBad = 0xff6868ffu;
+        // The FPS counter's numbers, refreshed three times a second.
         static int shown = 0, shown_total = 0;  // the game's frames; with frame generation's, 0 without it
+        static float shown_ms = 0.0f, shown_low = 0.0f, shown_worst = 0.0f, gpu_ms = 0.0f;
         static std::uint64_t shown_at = 0;
-        // Beside it, how busy our work kept the GPU (host/gpu_busy.cpp) over
-        // the last three refreshes, about a second. Task Manager's GPU column
-        // cannot say it on AMD's driver.
         static int gpu_pct = -1;
         static GpuBusy busy_was[3];
         static std::uint64_t busy_at[3];
-        const std::uint64_t now = host_clock_monotonic_ns();
-        if (now - shown_at >= 333'000'000) {
-            const std::uint64_t last = g_fps_last_ns.load(std::memory_order_relaxed);
-            double fps = g_fps_avg.load(std::memory_order_relaxed);
-            if (last && now > last + 500'000'000) fps = std::min(fps, 1e9 / static_cast<double>(now - last));
-            shown = last ? static_cast<int>(fps + 0.5) : 0;
-            // With frame generation, beside it in brackets what is on screen:
-            // the game's frames and the ones generated between them.
-            // (None until AMD's swapchain has been measured: framegen_shown_per_frame 0.)
-            shown_total = last && framegen_active() ? static_cast<int>(fps * framegen_shown_per_frame() + 0.5) : 0;
-            shown_at = now;
-            const GpuBusy b = host_gpu_busy();
-            if (b.on && busy_was[0].on) {
-                const double secs = static_cast<double>(now - busy_at[0]) * 1e-9;
-                const double pct = secs > 0.0 ? static_cast<double>(b.busy_ns - busy_was[0].busy_ns) / 1e7 / secs : 0.0;
-                gpu_pct = static_cast<int>(std::lround(std::clamp(pct, 0.0, 100.0)));
-            }
-            busy_was[0] = busy_was[1];
-            busy_at[0] = busy_at[1];
-            busy_was[1] = busy_was[2];
-            busy_at[1] = busy_at[2];
-            busy_was[2] = b;
-            busy_at[2] = now;
-            for (int k = 0; k < 2; ++k) {
-                if (!busy_was[k].on) {  // the first refreshes: the window starts here
-                    busy_was[k] = b;
-                    busy_at[k] = now;
-                }
-            }
-        }
-        float dw = 0.0f;
-        {
-            std::lock_guard<std::mutex> ml(g_mouse_mu);
-            dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
-        }
-        char rate[24], text[48];
-        if (shown_total > 0) {
-            std::snprintf(rate, sizeof(rate), "%d (%d) FPS", shown, shown_total);
-        } else {
-            std::snprintf(rate, sizeof(rate), "%d FPS", shown);
-        }
-        if (gpu_pct >= 0) {
-            std::snprintf(text, sizeof(text), "%s  GPU %d%%", rate, gpu_pct);
-        } else {
-            std::snprintf(text, sizeof(text), "%s", rate);
-        }
-        const float scale = 0.8f, w = host_overlay_text_width(scale, text);
-        const float x = dw - w - 20.0f, y = 14.0f;
-        host_overlay_rect(x - 8.0f, y - 4.0f, w + 16.0f, 24.0f * scale + 8.0f, 0x000000a0u);
-        host_overlay_text(x, y, scale, 0xe6e6e6ffu, text);
-    }
-    // The top right's next line: below the FPS counter when it is on.
-    float corner_y = fps_on ? 14.0f + 24.0f * 0.8f + 16.0f : 14.0f;
-    if (fps_on) {
-        // Under it: the size the 3D is drawn at now (dynamic resolution moves it, engine/render_scale.h), the last
-        // frames' time as a line - flat is even pacing - against the frame rate's interval, and their worst.
-        float dw = 0.0f;
-        {
-            std::lock_guard<std::mutex> ml(g_mouse_mu);
-            dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
-        }
+        static std::uint32_t busy_frames[3];
+        static RenderDesc desc;
         const std::uint32_t n = g_ft_n.load(std::memory_order_acquire);
         const std::uint32_t count = std::min(n, kFrameTimes);
-        float worst = 0.0f, sum = 0.0f;
-        for (std::uint32_t k = 0; k < count; ++k) {
-            const float v = g_ft[(n - 1 - k) % kFrameTimes].load(std::memory_order_relaxed);
-            worst = std::max(worst, v);
-            sum += v;
-        }
-        const float mean = count ? sum / static_cast<float>(count) : 0.0f;
-        char text[96];
-        RenderScale rs;
-        unsigned ow = 0, oh = 0;
-        live_resolution_current(&ow, &oh);
-        if (render_scale_on(&rs))
-            std::snprintf(text, sizeof(text), "3D %ux%u%s  %.1f ms  max %.1f", rs.render_w, rs.render_h,
-                          render_scale_dynamic_height() ? " (dynamic)" : "", mean, worst);
-        else if (ow && oh && render_scale_dynamic_height())
-            std::snprintf(text, sizeof(text), "3D %ux%u (dynamic)  %.1f ms  max %.1f",
-                          static_cast<unsigned>(std::lround(static_cast<double>(ow) * render_scale_dynamic_height() / oh)), render_scale_dynamic_height(),
-                          mean, worst);
-        else if (ow && oh)
-            std::snprintf(text, sizeof(text), "3D %ux%u  %.1f ms  max %.1f", ow, oh, mean, worst);
-        else
-            std::snprintf(text, sizeof(text), "%.1f ms  max %.1f", mean, worst);
-        const float scale = 0.8f, gw = static_cast<float>(kFrameTimes), gh = 56.0f;
-        const float tw = host_overlay_text_width(scale, text);
-        const float box_w = std::max(tw, gw);
-        const float x = dw - box_w - 20.0f;
-        float y = corner_y;
-        host_overlay_rect(x - 8.0f, y - 4.0f, box_w + 16.0f, 24.0f * scale + 8.0f + gh + 8.0f, 0x000000a0u);
-        host_overlay_text(dw - tw - 20.0f, y, scale, 0xe6e6e6ffu, text);
-        y += 24.0f * scale + 6.0f;
-        // 0 to 2x the interval top to bottom; the interval's line in the middle.
-        const float fps_now = g_fps_avg.load(std::memory_order_relaxed);
-        const float interval = fps_now > 1.0f ? 1000.0f / std::max(1.0f, std::round(fps_now)) : 16.667f;
-        const float top = 2.0f * interval;
-        const float gx = dw - gw - 20.0f;
-        host_overlay_rect(gx, y + gh * 0.5f, gw, 1.0f, 0x60a0ff70u);
-        float prev_y = -1.0f;
-        for (std::uint32_t k = 0; k < count; ++k) {
-            const float v = g_ft[(n - count + k) % kFrameTimes].load(std::memory_order_relaxed);
-            const float py = y + gh - std::min(v, top) / top * gh;
-            const float lo = prev_y < 0.0f ? py : std::min(prev_y, py), hi = prev_y < 0.0f ? py : std::max(prev_y, py);
-            const std::uint32_t colour = v > interval * 1.5f ? 0xff5050ffu : 0x60ff60ffu;
-            host_overlay_rect(gx + static_cast<float>(gw - count + k), lo - 1.0f, 1.0f, hi - lo + 2.0f, colour);
-            prev_y = py;
-        }
-        corner_y = y + gh + 16.0f;
-    }
-    if (host_settings_ref().memory_counter) {
-        // The memory counter, below the FPS counter: the video memory the
-        // driver counts against bbhost and how much of ours is cache (given
-        // back when memory runs short), and the host memory the GPU reads -
-        // the game's own memory imported, upload staging - which Windows
-        // counts as shared GPU memory, so the two read beside Task Manager's
-        // dedicated and shared columns (docs/running.md). Read once a second;
-        // the cache from the video memory census, run here every 30 s (2-3 ms
-        // under the renderer's lock) - when that lock is free: this thread
-        // never waits for it, and tries again the next second.
-        static char text[96] = "";
-        static std::uint64_t read_at = 0, census_at = 0;
-        const std::uint64_t now = host_clock_monotonic_ns();
-        if (!read_at || now - read_at >= 1'000'000'000ull) {
-            read_at = now;
-            bool census = !census_at || now - census_at >= 30'000'000'000ull;
-            if (census) {
-                census = host_gpu_memory_census_refresh();
-                if (census) census_at = now;
-            }
-            GpuMemoryGlance m;
-            text[0] = '\0';
-            if (host_gpu_memory_glance(m)) {
-                const auto gb = [](std::uint64_t b) { return static_cast<double>(b) / static_cast<double>(1ull << 30); };
-                if (m.cache_known) {
-                    std::snprintf(text, sizeof(text), "VRAM %.1f GB (%.1f cache)  Shared %.1f GB", gb(m.vram), gb(std::min(m.cache, m.vram)),
-                                  gb(m.shared));
-                } else {
-                    std::snprintf(text, sizeof(text), "VRAM %.1f GB  Shared %.1f GB", gb(m.vram), gb(m.shared));
+        if (fps_on) {
+            const std::uint64_t now = host_clock_monotonic_ns();
+            if (now - shown_at >= 333'000'000) {
+                const std::uint64_t last = g_fps_last_ns.load(std::memory_order_relaxed);
+                double fps = g_fps_avg.load(std::memory_order_relaxed);
+                if (last && now > last + 500'000'000) fps = std::min(fps, 1e9 / static_cast<double>(now - last));
+                shown = last ? static_cast<int>(fps + 0.5) : 0;
+                shown_ms = shown > 0 ? static_cast<float>(1000.0 / fps) : 0.0f;
+                // With frame generation, beside it in brackets what is on screen:
+                // the game's frames and the ones generated between them.
+                // (None until AMD's swapchain has been measured: framegen_shown_per_frame 0.)
+                shown_total = last && framegen_active() ? static_cast<int>(fps * framegen_shown_per_frame() + 0.5) : 0;
+                shown_at = now;
+                // The 1% low (the slowest 1% of the last frames' mean, as a rate) and the worst frame.
+                static float sorted[kFrameTimes];
+                for (std::uint32_t k = 0; k < count; ++k) sorted[k] = g_ft[(n - 1 - k) % kFrameTimes].load(std::memory_order_relaxed);
+                std::sort(sorted, sorted + count, std::greater<float>());
+                const std::uint32_t slow = std::max<std::uint32_t>(1, count / 100);
+                float slow_sum = 0.0f;
+                for (std::uint32_t k = 0; k < std::min(slow, count); ++k) slow_sum += sorted[k];
+                shown_low = count ? 1000.0f / std::max(0.001f, slow_sum / static_cast<float>(std::min(slow, count))) : 0.0f;
+                shown_worst = count ? sorted[0] : 0.0f;
+                // The GPU over the last three refreshes, about a second: its load, and its time a frame.
+                const GpuBusy b = host_gpu_busy();
+                if (b.on && busy_was[0].on) {
+                    const double secs = static_cast<double>(now - busy_at[0]) * 1e-9;
+                    const double busy = static_cast<double>(b.busy_ns - busy_was[0].busy_ns);
+                    const double pct = secs > 0.0 ? busy / 1e7 / secs : 0.0;
+                    gpu_pct = static_cast<int>(std::lround(std::clamp(pct, 0.0, 100.0)));
+                    const std::uint32_t frames = n - busy_frames[0];
+                    gpu_ms = frames ? static_cast<float>(busy / 1e6 / frames) : 0.0f;
                 }
-                // In the log too, at each census, in MiB: what the counter showed, beside Task Manager's.
-                if (census)
-                    host_log("memory counter: video memory %llu MiB (cache %llu MiB%s), shared %llu MiB%s",
-                             static_cast<unsigned long long>(m.vram >> 20), static_cast<unsigned long long>(m.cache >> 20),
-                             m.cache_known ? "" : ", no census yet", static_cast<unsigned long long>(m.shared >> 20),
-                             m.integrated ? " (an integrated GPU: Windows counts both as shared)" : "");
+                busy_was[0] = busy_was[1];
+                busy_at[0] = busy_at[1];
+                busy_frames[0] = busy_frames[1];
+                busy_was[1] = busy_was[2];
+                busy_at[1] = busy_at[2];
+                busy_frames[1] = busy_frames[2];
+                busy_was[2] = b;
+                busy_at[2] = now;
+                busy_frames[2] = n;
+                for (int k = 0; k < 2; ++k) {
+                    if (!busy_was[k].on) {  // the first refreshes: the window starts here
+                        busy_was[k] = b;
+                        busy_at[k] = now;
+                        busy_frames[k] = n;
+                    }
+                }
+                desc = render_scale_describe();
             }
         }
-        if (text[0]) {
-            float dw = 0.0f;
+        // The frame rate aimed at: dynamic resolution's, else the frame rate limit's (for the colours).
+        const double aim = desc.drs ? desc.drs_target : hs_panel.frame_cap > 0 ? static_cast<double>(hs_panel.frame_cap) : 0.0;
+        const auto rate_colour = [&](double fps) {
+            if (aim <= 0.0) return kWhite;
+            return fps >= aim * 0.97 ? kGood : fps >= aim * 0.85 ? kWarn : kBad;
+        };
+        char head[48] = "";
+        if (fps_on) {
+            if (shown_total > 0) {
+                std::snprintf(head, sizeof(head), "%d (%d) FPS", shown, shown_total);
+            } else {
+                std::snprintf(head, sizeof(head), "%d FPS", shown);
+            }
+            std::snprintf(add_row("Frame", kWhite), sizeof(PanelRow::value), "%.1f ms   1%% low %.0f   max %.1f ms", shown_ms, shown_low, shown_worst);
+            if (gpu_pct >= 0) {
+                std::snprintf(add_row("GPU", aim > 0.0 && shown < aim * 0.97 && gpu_pct < 85 ? kWarn : kWhite), sizeof(PanelRow::value), "%d%%   %.1f ms a frame", gpu_pct, gpu_ms);
+            }
+            if (desc.drawn_w && desc.drawn_h) {
+                // The 3D: what is shaded each frame - the whole picture's
+                // pixels for checkerboard rendering are rebuilt from two frames.
+                char* v = add_row("3D", kWhite);
+                if (desc.checkerboard) {
+                    std::snprintf(v, sizeof(PanelRow::value), "%ux%u  checkerboard -> %ux%u", desc.drawn_w, desc.drawn_h,
+                                  desc.drawn_w * 2 > desc.scene_w ? desc.scene_w : desc.drawn_w * 2, desc.drawn_h);
+                } else {
+                    std::snprintf(v, sizeof(PanelRow::value), "%ux%u", desc.drawn_w, desc.drawn_h);
+                }
+                const double pixels = desc.output_w && desc.output_h
+                                          ? 100.0 * desc.drawn_w * desc.drawn_h / (static_cast<double>(desc.output_w) * desc.output_h)
+                                          : 0.0;
+                std::snprintf(add_row("Output", kDim), sizeof(PanelRow::value), "%ux%u   (the 3D shades %.0f%% of it)", desc.output_w,
+                              desc.output_h, pixels);
+                char* m = add_row("Mode", kDim);
+                int at = 0;
+                const auto put = [&](const char* s) {
+                    if (at > 0 && at < static_cast<int>(sizeof(PanelRow::value)) - 4) at += std::snprintf(m + at, sizeof(PanelRow::value) - at, " + ");
+                    if (at < static_cast<int>(sizeof(PanelRow::value))) at += std::snprintf(m + at, sizeof(PanelRow::value) - at, "%s", s);
+                };
+                char part[48];
+                if (desc.drs) {
+                    std::snprintf(part, sizeof(part), "DRS %.0f%% (aim %.0f fps)", desc.drs_scale * 100.0, desc.drs_target);
+                    put(part);
+                }
+                if (desc.checkerboard) put("checkerboard");
+                if (desc.upscaler) {
+                    static const char* const kQuality[] = {"native", "Quality", "Balanced", "Performance"};
+                    const char* name = desc.upscaler == 1   ? "DLSS"
+                                       : desc.upscaler == 2 ? (hs_panel.upscaler == 3 ? "FSR 3" : "FSR")
+                                                            : "TAA";
+                    if (desc.upscaler == kUpscaleTaa) {
+                        std::snprintf(part, sizeof(part), "%s", name);
+                    } else {
+                        std::snprintf(part, sizeof(part), "%s %s", name, kQuality[std::clamp(hs_panel.upscale_quality, 0, 3)]);
+                    }
+                    put(part);
+                }
+                if (!at) put("native");
+                if (desc.checkerboard_off) put("(checkerboard off: an upscaler runs)");
+            }
+        }
+        if (hs_panel.memory_counter) {
+            // The memory counter: the video memory the driver counts against
+            // bbhost and how much of ours is cache (given back when memory
+            // runs short), and the host memory the GPU reads - the game's own
+            // memory imported, upload staging - which Windows counts as shared
+            // GPU memory, so the two read beside Task Manager's dedicated and
+            // shared columns (docs/running.md). Read once a second; the cache
+            // from the video memory census, run here every 30 s (2-3 ms under
+            // the renderer's lock) - when that lock is free: this thread never
+            // waits for it, and tries again the next second.
+            static char text[96] = "";
+            static std::uint64_t read_at = 0, census_at = 0;
+            const std::uint64_t now = host_clock_monotonic_ns();
+            if (!read_at || now - read_at >= 1'000'000'000ull) {
+                read_at = now;
+                bool census = !census_at || now - census_at >= 30'000'000'000ull;
+                if (census) {
+                    census = host_gpu_memory_census_refresh();
+                    if (census) census_at = now;
+                }
+                GpuMemoryGlance m;
+                text[0] = '\0';
+                if (host_gpu_memory_glance(m)) {
+                    const auto gb = [](std::uint64_t b) { return static_cast<double>(b) / static_cast<double>(1ull << 30); };
+                    if (m.cache_known) {
+                        std::snprintf(text, sizeof(text), "%.1f GB (%.1f cache)   shared %.1f GB", gb(m.vram), gb(std::min(m.cache, m.vram)),
+                                      gb(m.shared));
+                    } else {
+                        std::snprintf(text, sizeof(text), "%.1f GB   shared %.1f GB", gb(m.vram), gb(m.shared));
+                    }
+                    // In the log too, at each census, in MiB: what the counter showed, beside Task Manager's.
+                    if (census)
+                        host_log("memory counter: video memory %llu MiB (cache %llu MiB%s), shared %llu MiB%s",
+                                 static_cast<unsigned long long>(m.vram >> 20), static_cast<unsigned long long>(m.cache >> 20),
+                                 m.cache_known ? "" : ", no census yet", static_cast<unsigned long long>(m.shared >> 20),
+                                 m.integrated ? " (an integrated GPU: Windows counts both as shared)" : "");
+                }
+            }
+            if (text[0]) std::snprintf(add_row("VRAM", kWhite), sizeof(PanelRow::value), "%s", text);
+        }
+        if (hs_panel.perf_overlay) {
+            // The performance meter: the bottleneck meter's last second
+            // (host/perf_meter.h) - what limits the frame rate and what is
+            // next, then the main loop's frame split and the command
+            // processor's and the GPU's loads. Read four times a second (the
+            // meter writes once); on with tooling off, it starts the meter.
+            perf_meter_want();
+            static char lines[2][96] = {"measuring", ""};
+            static std::uint64_t read_at = 0;
+            const std::uint64_t now = host_clock_monotonic_ns();
+            if (!read_at || now - read_at >= 250'000'000ull) {
+                read_at = now;
+                char a[96], b[96];
+                if (perf_meter_glance(a, b)) {
+                    // (its first line says "Limit: ..." itself)
+                    std::snprintf(lines[0], sizeof(lines[0]), "%s", std::strncmp(a, "Limit: ", 7) == 0 ? a + 7 : a);
+                    std::snprintf(lines[1], sizeof(lines[1]), "%s", b);
+                }
+            }
+            std::snprintf(add_row("Limit", kWarn), sizeof(PanelRow::value), "%s", lines[0]);
+            if (lines[1][0]) std::snprintf(add_row("CPU", kDim), sizeof(PanelRow::value), "%s", lines[1]);
+        }
+        if (fps_on || nrows > 0) {
+            float dw = 0.0f, dh = 0.0f;
             {
                 std::lock_guard<std::mutex> ml(g_mouse_mu);
                 dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
+                dh = g_display_h ? static_cast<float>(g_display_h) : 1080.0f;
             }
-            const float scale = 0.8f, w = host_overlay_text_width(scale, text);
-            const float x = dw - w - 20.0f, y = corner_y;
-            host_overlay_rect(x - 8.0f, y - 4.0f, w + 16.0f, 24.0f * scale + 8.0f, 0x000000a0u);
-            host_overlay_text(x, y, scale, 0xe6e6e6ffu, text);
-            corner_y += 24.0f * scale + 16.0f;
+            // Below the game's own top right (its Blood Echoes and Insight, down to about 9% of the height).
+            corner_y = std::max(corner_y, std::round(dh * 0.16f));
+            constexpr float kScale = 0.72f, kHead = 1.05f, kLine = 24.0f * kScale + 5.0f, kPad = 10.0f, kGraphH = 48.0f;
+            float label_w = 0.0f, value_w = 0.0f;
+            for (int k = 0; k < nrows; ++k) {
+                label_w = std::max(label_w, host_overlay_text_width(kScale, rows[k].label));
+                value_w = std::max(value_w, host_overlay_text_width(kScale, rows[k].value));
+            }
+            const float gap = 12.0f;
+            const float head_w = head[0] ? host_overlay_text_width(kHead, head) : 0.0f;
+            const float inner = std::max({label_w + gap + value_w, head_w, fps_on ? static_cast<float>(kFrameTimes) : 0.0f});
+            float height = kPad * 2.0f + static_cast<float>(nrows) * kLine;
+            if (fps_on) height += 24.0f * kHead + 8.0f + kGraphH + 8.0f;
+            const float x = dw - inner - kPad * 2.0f - 16.0f;
+            float y = corner_y;
+            host_overlay_rect(x, y, inner + kPad * 2.0f, height, 0x000000b8u);
+            y += kPad;
+            const float left = x + kPad;
+            if (fps_on) {
+                host_overlay_text(left, y, kHead, rate_colour(shown), head);
+                y += 24.0f * kHead + 8.0f;
+                // The last frames' times: 0 to 2x the interval bottom to top, the interval's line in the middle.
+                const float fps_now = g_fps_avg.load(std::memory_order_relaxed);
+                const float interval = fps_now > 1.0f ? 1000.0f / std::max(1.0f, std::round(fps_now)) : 16.667f;
+                const float top = 2.0f * interval;
+                const float gw = static_cast<float>(kFrameTimes);
+                const float gx = left + inner - gw;
+                host_overlay_rect(gx, y, gw, kGraphH, 0xffffff12u);
+                host_overlay_rect(gx, y + kGraphH * 0.5f, gw, 1.0f, 0x60a0ff70u);
+                float prev_y = -1.0f;
+                for (std::uint32_t k = 0; k < count; ++k) {
+                    const float v = g_ft[(n - count + k) % kFrameTimes].load(std::memory_order_relaxed);
+                    const float py = y + kGraphH - std::min(v, top) / top * kGraphH;
+                    const float lo = prev_y < 0.0f ? py : std::min(prev_y, py), hi = prev_y < 0.0f ? py : std::max(prev_y, py);
+                    const std::uint32_t colour = v > interval * 1.5f ? 0xff5050ffu : 0x60ff60ffu;
+                    host_overlay_rect(gx + static_cast<float>(gw - count + k), lo - 1.0f, 1.0f, hi - lo + 2.0f, colour);
+                    prev_y = py;
+                }
+                y += kGraphH + 8.0f;
+            }
+            for (int k = 0; k < nrows; ++k) {
+                host_overlay_text(left, y, kScale, kDim, rows[k].label);
+                host_overlay_text(left + label_w + gap, y, kScale, rows[k].colour, rows[k].value);
+                y += kLine;
+            }
+            corner_y += height + 12.0f;
         }
-    }
-    if (host_settings_ref().perf_overlay) {
-        // The performance meter, below the memory counter: the bottleneck
-        // meter's last second (host/perf_meter.h) - what limits the frame
-        // rate and what is next, then the main loop's frame split and the
-        // command processor's and the GPU's loads. Read four times a second
-        // (the meter writes once); on with tooling off, it starts the meter.
-        perf_meter_want();
-        static char lines[2][96] = {"Performance meter: measuring", ""};
-        static std::uint64_t read_at = 0;
-        const std::uint64_t now = host_clock_monotonic_ns();
-        if (!read_at || now - read_at >= 250'000'000ull) {
-            read_at = now;
-            perf_meter_glance(lines[0], lines[1]);
-        }
-        float dw = 0.0f;
-        {
-            std::lock_guard<std::mutex> ml(g_mouse_mu);
-            dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
-        }
-        for (const char* text : lines) {
-            if (!text[0]) continue;
-            const float scale = 0.8f, w = host_overlay_text_width(scale, text);
-            const float x = dw - w - 20.0f, y = corner_y;
-            host_overlay_rect(x - 8.0f, y - 4.0f, w + 16.0f, 24.0f * scale + 8.0f, 0x000000a0u);
-            host_overlay_text(x, y, scale, 0xe6e6e6ffu, text);
-            corner_y += 24.0f * scale + 8.0f;
-        }
-        corner_y += 8.0f;
     }
     {
         // A plugin's banner (host_message_show): centred in the upper third,
