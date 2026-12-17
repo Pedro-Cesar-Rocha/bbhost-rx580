@@ -208,6 +208,7 @@ struct State {
     int cp_hot = 0;                   // resting on a card of its own: windows in a row with the command processor busy kWakeCp
     int near = 0;                     // ... and with the frame at its cap or nearly (the limiter waiting kWakeSlack or more)
     int gpu_bound = 0;                // windows in a row GPU-bound
+    int saturated = 0;                // working on a card of its own: windows in a row with the command processor saturated
     int settle = kSkip;               // the state's own windows (outside an experiment) start after this many more
     double own[kPhase] = {};          // ... and its last kPhase windows' frame rates: an experiment's first phase
     int own_n = 0;
@@ -514,8 +515,18 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         }
         if (!s.experiments) return kStay;
         own_window(s, w);
+        // On a graphics card of its own, the command processor busy kSaturated and the game held back by it kQuiet
+        // for an experiment's phase of windows in a row: a rest hands it the pool's draws on top of a core's whole time,
+        // and the frame can only be slower - no probe (the next one an interval on). The RX 580 at Central Yharnam's
+        // bonfire with an i3-10105F, uncapped, checkerboard: a probe every 10 s rested the pool 1.5-5 s with the command
+        // processor 100% busy and the game held back 16-23% before each, and the frame never came out faster resting.
+        s.saturated = w.discrete && w.cp >= kSaturated && w.held >= kQuiet ? s.saturated + 1 : 0;
         if (!s.next_at) s.next_at = now + s.interval_ns;
         if (now < s.next_at || s.own_n < kPhase) return kStay;
+        if (s.saturated >= kPhase) {
+            s.next_at = now + s.interval_ns;
+            return kStay;
+        }
         // A probe: the pool's last windows, then a rest.
         s.before = median(s.own, s.own_n);
         s.middle = s.after = 0;

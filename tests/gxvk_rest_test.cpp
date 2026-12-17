@@ -965,6 +965,28 @@ int main() {
         check(step(q, hot, t += kWin) == kStay && q.resting, "woken after one window at 90% (discrete)", 0);
         check(step(q, hot, t += kWin) == kWake && !q.resting && q.event == gxvk_rest::kEvCapWake, "not woken at 90% twice (discrete)", 1);
     }
+    // A graphics card of its own, uncapped, the command processor 97% busy and the game held back 15% by it: no probe
+    // in 10 minutes (resting could only hand it more). The same with the game held back 5%: the probe at 10 s.
+    {
+        State s;
+        bool rested = false;
+        for (int k = 0; k < 1200; ++k) {
+            gxvk_rest::Window w = openf(0.15, 66.0, 0.95);
+            w.cp = 0.97;
+            w.discrete = true;
+            if (step(s, w, t += kWin) != kStay || s.resting) rested = true;
+        }
+        check(!rested, "a probe with the command processor saturated (discrete)", 0);
+        State q;
+        bool probed = false;
+        for (int k = 0; k < 40 && !probed; ++k) {
+            gxvk_rest::Window w = openf(0.05, 66.0, 0.5);
+            w.cp = 0.97;
+            w.discrete = true;
+            probed = step(q, w, t += kWin) == kRest && q.phase == gxvk_rest::kProbeRest;
+        }
+        check(probed, "no probe with the game held back 5% (discrete)", 0);
+    }
     if (g_failures) {
         std::printf("gxvk_rest_test: %d failures\n", g_failures);
         return 1;
