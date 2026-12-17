@@ -361,6 +361,32 @@ struct ShaderStage {
         lifted = hit->lifted;
     }
 };
+// A whole pipeline's create info (create_gfx_pipeline's create_whole), kept so
+// a worker can build it again with its indexed loads' words 3 and strides as
+// specialization constants (whole_relink_build): on a driver without
+// VK_EXT_graphics_pipeline_library - AMD's on Windows - every pipeline is whole,
+// and without this its shaders read those words and strides from the params at
+// every vertex and pixel (a stride's index * stride is a quarter-rate v_mul_lo_u32
+// each). Deep copies: the build needs nothing of the draw that made it.
+struct WholeBuild {
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
+    int wave_stage = -1;  // the stage `wave` chains to, -1 none
+    std::vector<VkVertexInputBindingDescription> bindings;
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    VkPipelineViewportStateCreateInfo vp{};
+    bool gl_clip = false;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    VkPipelineMultisampleStateCreateInfo ms{};
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    std::vector<VkPipelineColorBlendAttachmentState> blends;
+    std::vector<VkDynamicState> dynamic;
+    std::vector<VkFormat> color_formats;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED, stencil_format = VK_FORMAT_UNDEFINED;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipelineCreateFlags flags = 0;
+};
 struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
@@ -468,6 +494,8 @@ struct GfxPipeline {
     // specialization - the elements' formats, the state it was made with.
     // (The flag's clearing is published: relink_pending_of().)
     bool relink_pending = false;
+    // A whole pipeline's: what to build it again from, specialized (WholeBuild); null for one from libraries.
+    std::shared_ptr<const WholeBuild> whole_relink;
     VkPipeline relink_libs[4] = {};
     bool relink_formats = false;
     std::uint32_t relink_vertex_formats[16] = {};
@@ -6178,6 +6206,7 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     pl.relink_discard = pre->relink_discard;
     pl.raster_discard = pre->raster_discard;
     pl.relink_pending = pre->relink_pending;
+    pl.whole_relink = pre->whole_relink;
     pl.prebuilt = true;
     if (recipe) {
         std::lock_guard<std::mutex> lk(g_pmanifest.mu);
@@ -8851,6 +8880,8 @@ struct PrecompileJob {
     std::uint32_t w3[2][16] = {};
     std::uint32_t stride[2][16] = {};
     std::uint16_t w3_mask[2] = {};
+    // A whole pipeline's relink (no libraries): built again from this with the words above.
+    std::shared_ptr<const WholeBuild> whole;
 };
 struct PrecompileRecord {  // what a pixel shader was compiled with
     std::uint32_t rsrc1 = 0, rsrc2 = 0, ps_input_ena = 0, flat_mask = 0;
@@ -9146,14 +9177,26 @@ const bool g_relink_stride = [] {
     const char* e = std::getenv("BBHOST_RELINK_STRIDE");
     return !(e && e[0] == '0');
 }();
+// BBHOST_WHOLE_RELINK=0: whole pipelines (no VK_EXT_graphics_pipeline_library:
+// AMD's Windows driver) keep reading their indexed loads' words 3 and strides
+// from the params. By default a whole pipeline whose first draw has any is
+// built again behind the game with them as constants (WholeBuild), as a
+// library pipeline's optimized relink is, and swapped in; draws whose words
+// differ bind the first build (spec_w3_matches).
+const bool g_whole_relink = [] {
+    const char* e = std::getenv("BBHOST_WHOLE_RELINK");
+    return !(e && e[0] == '0');
+}();
 std::atomic<std::uint64_t> g_spec_w3_misses{0}, g_spec_w3_draws{0};
 // Under g.mu: the relink link_gfx_pipeline left pending, with the draw's params.
 void queue_library_relink(GfxPipeline& pl, const gcn::StageParams params[2]) {
     std::atomic_ref<bool>(pl.relink_pending).store(false, std::memory_order_release);  // (relink_pending_of)
+    if (!pl.library && !pl.whole_relink) return;  // (a prebuilt pipeline's flag without what to build it from)
     Precompiler& w = precompiler();
     PrecompileJob job;
     job.type = 0;
     job.relink = &pl;
+    job.whole = pl.whole_relink;
     std::copy(pl.relink_libs, pl.relink_libs + 4, job.libraries);
     job.layout = pl.layout;
     job.specialize_formats = pl.relink_formats;
@@ -9179,7 +9222,13 @@ void queue_library_relink(GfxPipeline& pl, const gcn::StageParams params[2]) {
         pl.spec_w3_mask[0] = job.w3_mask[0];
         pl.spec_w3_mask[1] = job.w3_mask[1];
     }
-    recipe_note_relink(pl);
+    if (job.whole) {
+        // Nothing to make constant: the first build is the pipeline. (Not in
+        // the manifest's recipe either: its relinks are of libraries.)
+        if (!(job.w3_mask[0] | job.w3_mask[1])) return;
+    } else {
+        recipe_note_relink(pl);
+    }
     // BBHOST_RELINK_W3_LOG=1: what each relink's indexed loads had.
     static const bool w3_log = [] {
         const char* e = std::getenv("BBHOST_RELINK_W3_LOG");
@@ -9206,8 +9255,90 @@ void queue_library_relink(GfxPipeline& pl, const gcn::StageParams params[2]) {
     w.relinks_queued.fetch_add(1, std::memory_order_relaxed);
     w.cv.notify_one();
 }
+// A whole pipeline's relink (WholeBuild): the same create info, its vertex and
+// pixel stages given the first draw's indexed loads' words 3 and strides as
+// specialization constants.
+VkPipeline whole_relink_build(Precompiler& w, const PrecompileJob& job) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const WholeBuild& b = *job.whole;
+    static const auto entries = [] {
+        std::array<VkSpecializationMapEntry, 32> e{};
+        for (std::uint32_t k = 0; k < 16; ++k) e[k] = {gcn::kCbW3SpecId + k, k * 4, 4};
+        for (std::uint32_t k = 0; k < 16; ++k) e[16 + k] = {gcn::kCbStrideSpecId + k, (16 + k) * 4, 4};
+        return e;
+    }();
+    std::uint32_t words[2][32] = {};
+    VkSpecializationInfo spec[2];
+    std::vector<VkPipelineShaderStageCreateInfo> stages = b.stages;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave = b.wave;
+    for (int st = 0; st < 2; ++st) {
+        std::copy(job.w3[st], job.w3[st] + 16, words[st]);
+        std::copy(job.stride[st], job.stride[st] + 16, words[st] + 16);
+        spec[st] = {32, entries.data(), sizeof(words[st]), words[st]};
+    }
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+        VkPipelineShaderStageCreateInfo& si = stages[i];
+        si.pNext = static_cast<int>(i) == b.wave_stage ? &wave : nullptr;
+        if (si.stage == VK_SHADER_STAGE_VERTEX_BIT && job.w3_mask[0]) si.pSpecializationInfo = &spec[0];
+        if (si.stage == VK_SHADER_STAGE_FRAGMENT_BIT && job.w3_mask[1]) si.pSpecializationInfo = &spec[1];
+    }
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = static_cast<std::uint32_t>(b.bindings.size());
+    vi.pVertexBindingDescriptions = b.bindings.data();
+    vi.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(b.attributes.size());
+    vi.pVertexAttributeDescriptions = b.attributes.data();
+    VkPipelineViewportStateCreateInfo vp = b.vp;
+    VkPipelineViewportDepthClipControlCreateInfoEXT vdcc{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
+    vdcc.negativeOneToOne = VK_TRUE;
+    vp.pNext = b.gl_clip ? &vdcc : nullptr;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = static_cast<std::uint32_t>(b.blends.size());
+    cb.pAttachments = b.blends.data();
+    VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dsi.dynamicStateCount = static_cast<std::uint32_t>(b.dynamic.size());
+    dsi.pDynamicStates = b.dynamic.data();
+    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = static_cast<std::uint32_t>(b.color_formats.size());
+    ri.pColorAttachmentFormats = b.color_formats.data();
+    ri.depthAttachmentFormat = b.depth_format;
+    ri.stencilAttachmentFormat = b.stencil_format;
+    VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gpci.pNext = &ri;
+    gpci.flags = b.flags;
+    gpci.stageCount = static_cast<std::uint32_t>(stages.size());
+    gpci.pStages = stages.data();
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &b.ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &b.rs;
+    gpci.pMultisampleState = &b.ms;
+    gpci.pDepthStencilState = &b.ds;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &dsi;
+    gpci.layout = b.layout;
+    w.relinks_w3.fetch_add(1, std::memory_order_relaxed);
+    VkPipeline p = VK_NULL_HANDLE;
+    const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &p) == VK_SUCCESS;
+    if (ok && pipeline_stats_wanted(job.relink->name)) {
+        static std::atomic<int> seq{0};
+        VkGraphicsPipelineCreateInfo again = gpci;
+        again.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+        VkPipeline s = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &again, nullptr, &s) == VK_SUCCESS) {
+            write_pipeline_stats(s, job.relink->name + (job.relink->lean ? "-lean-" : "-") + std::to_string(seq.fetch_add(1)) + "-whole-spec");
+            vkDestroyPipeline(g.device, s, nullptr);
+        }
+    }
+    w.relink_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
+    if (!ok) {
+        w.relinks_failed.fetch_add(1, std::memory_order_relaxed);
+        return VK_NULL_HANDLE;
+    }
+    return p;
+}
 // The optimized relink a job describes, built here; null when it failed.
 VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
+    if (job.whole) return whole_relink_build(w, job);
     const auto t0 = std::chrono::steady_clock::now();
     VkPipeline libraries[4];
     std::copy(job.libraries, job.libraries + 4, libraries);
@@ -11668,6 +11799,48 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         fragment_stage_unsized(stages.back());
         created = create_whole();
         fragment_stage_wave_refused(created);
+    }
+    // A whole pipeline whose shaders read indexed loads' words 3 or strides:
+    // built again at its first draw with them as constants (WholeBuild).
+    if (created && !linked && g_whole_relink && g_relink_w3 && g_library_relink && pl.lean && !pl.tess_hw && !pl.gs_native && !pl.gs.module &&
+        !pl.hlsl_salted) {
+        bool any = false;
+        for (const gcn::BufferBinding& bb : pl.vs.meta().buffers) any |= bb.indexed;
+        if (pl.ps.module) {
+            for (const gcn::BufferBinding& bb : pl.ps.meta().buffers) any |= bb.indexed;
+        }
+        if (any) {
+            auto b = std::make_shared<WholeBuild>();
+            b->stages = stages;
+            for (std::size_t i = 0; i < b->stages.size(); ++i) {
+                if (b->stages[i].pNext == &ps_wave) {
+                    b->wave = ps_wave;
+                    b->wave.pNext = nullptr;
+                    b->wave_stage = static_cast<int>(i);
+                }
+                b->stages[i].pNext = nullptr;
+                b->stages[i].pSpecializationInfo = nullptr;
+            }
+            if (vi.vertexBindingDescriptionCount) b->bindings.assign(vi.pVertexBindingDescriptions, vi.pVertexBindingDescriptions + vi.vertexBindingDescriptionCount);
+            if (vi.vertexAttributeDescriptionCount)
+                b->attributes.assign(vi.pVertexAttributeDescriptions, vi.pVertexAttributeDescriptions + vi.vertexAttributeDescriptionCount);
+            b->ia = ia;
+            b->vp = vp;
+            b->vp.pNext = nullptr;
+            b->gl_clip = f.gl_clip_space;
+            b->rs = rs;
+            b->ms = ms;
+            b->ds = ds;
+            b->blends.assign(cb.pAttachments, cb.pAttachments + cb.attachmentCount);
+            b->dynamic.assign(dyn, dyn + ndyn);
+            b->color_formats.assign(f.color_formats.begin(), f.color_formats.end());
+            b->depth_format = f.depth_format;
+            b->stencil_format = f.stencil_format;
+            b->layout = gpci.layout;
+            b->flags = gpci.flags;
+            pl.whole_relink = std::move(b);
+            pl.relink_pending = true;
+        }
     }
     if (created && hlsl_test_refused(pl)) {
         vkDestroyPipeline(g.device, pl.pipeline, nullptr);
