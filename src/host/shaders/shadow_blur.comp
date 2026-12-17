@@ -1,0 +1,138 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// The shadow mask's depth-aware blur - the game's pass 061fbbf6+11ffdfb5, two
+// draws a frame (into a second target, then back into the first) - as one
+// compute pass a draw (host/shadow_blur.cpp).
+//
+// The game's pixel shader takes 13 point samples of an RGBA8 target - the
+// pixel's own and 12 around it, offsets and weights from its constant buffer
+// (a diamond two texels a step, four at most, the same both draws) - decodes
+// each texel's depth from its first three channels and turns it linear - a
+// reciprocal a sample - and weighs each sample's mask (alpha) by its constant
+// weight and by exp2 of how far its linear depth is from the pixel's own,
+// relative to that depth. A texel was fetched and decoded by each of the 13
+// pixels that read it, and every pixel paid 12 exp2 and 15 reciprocals.
+//
+// Here a group takes a 32x32 tile of the output and the texels its taps reach
+// around it (four each way): each texel fetched once into shared memory with
+// its linear depth made there, once. Where the 13 samples' masks are all one
+// value - the lit and the shadowed areas, most of the picture - the game's
+// sums come out as that value times a ratio within a few ulps of 1 (the
+// weights finite and not negative, every linear depth a finite number of sane
+// size: the host and the tile's flag say so), which the UNORM8 target stores
+// as that same level: the pixel's mask is written as it is, with none of the
+// weights made. Elsewhere the weights are the game's arithmetic in its order -
+// the same reciprocals, products, fused multiply-adds and exp2 a sample, the
+// sums accumulated tap by tap, and the mask cut to a half float as the
+// game's colour export cuts it. The colour channels are the pixel's own
+// texel, as there.
+//
+// Compiled offline (tools/build_shaders.sh) into shadow_blur.spv.h.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D source;
+layout(set = 0, binding = 1) uniform sampler any_sampler;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D target;
+
+layout(push_constant) uniform Params {
+    ivec2 size;      // the target's (and the source's) size
+    int radius;      // the farthest tap along either axis (the host keeps it within kRadius)
+    int shortcut;    // 1: every weight finite and not negative, so a uniform neighbourhood keeps its mask
+    float c0;        // the depth's decode: the linear depth is -c1 / (c0 - depth)
+    float c1;
+    float pad1, pad2;
+    vec4 weight[3];  // taps 1-12's constant weights (the pixel's own is 1)
+    ivec4 offset[3]; // taps 1-12's offsets in texels: x in bits 0-15, y in 16-31 (signed)
+} pc;
+
+const int kTile = 32;
+const int kRadius = 4;
+const int kSpan = kTile + 2 * kRadius;            // 40
+const int kTexels = kSpan * kSpan;                // 1600
+const int kLoads = (kTexels + 255) / 256;         // 7
+// One entry a texel of the tile and its apron, row by row: (-c1 * (1 / (c0 - depth)), mask) - a sample's linear
+// depth as the game's shader makes it (the product of -c1 and the reciprocal).
+shared vec2 tile[kTexels];
+// Set when a texel's linear depth is not a finite number of sane size (a depth at c0): the tile takes no shortcut.
+shared uint degenerate;
+
+float decode(vec4 t) {
+    precise float d = fma(t.z, 1.0, fma(t.x, 1.5378700481960549950599670410156e-05, 0.0039215688593685626983642578125 * t.y));
+    return d;
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const ivec2 corner = ivec2(gl_WorkGroupID.xy) * kTile;
+    const ivec2 origin = corner - kRadius;
+    const float k = -pc.c1;
+    if (tid == 0) degenerate = 0u;
+    // The fetches first, all of them (each coordinate clamped - a point sampler that clamps to the edge - and a load
+    // past the tile's texels harmless), then the decodes: the loads' latencies overlap.
+    vec4 t[kLoads];
+    [[unroll]] for (int it = 0; it < kLoads; ++it) {
+        const int i = min(tid + it * 256, kTexels - 1);
+        const ivec2 p = clamp(origin + ivec2(i % kSpan, i / kSpan), ivec2(0), pc.size - 1);
+        t[it] = texelFetch(sampler2D(source, any_sampler), p, 0);
+    }
+    barrier();  // `degenerate` cleared
+    bool odd = false;
+    [[unroll]] for (int it = 0; it < kLoads; ++it) {
+        const int i = tid + it * 256;
+        if (i < kTexels) {
+            precise float inv = 1.0 / (pc.c0 - decode(t[it]));
+            precise float z = k * inv;
+            odd = odd || !(abs(z) >= 1e-18 && abs(z) <= 1e18);
+            tile[i] = vec2(z, t[it].w);
+        }
+    }
+    if (odd) atomicOr(degenerate, 1u);
+    barrier();
+    const bool shortcut = pc.shortcut != 0 && degenerate == 0u;
+    const int col = tid % kTile;
+    [[unroll]] for (int n = 0; n < 4; ++n) {
+        const int row = tid / kTile + 8 * n;
+        const ivec2 p = corner + ivec2(col, row);
+        const int at = (row + kRadius) * kSpan + col + kRadius;
+        const vec2 c = tile[at];
+        vec2 s[12];
+        bool same = true;
+        [[unroll]] for (int j = 0; j < 12; ++j) {
+            const int o = pc.offset[j >> 2][j & 3];
+            s[j] = tile[at + (o >> 16) * kSpan + bitfieldExtract(o, 0, 16)];
+            same = same && s[j].y == c.y;
+        }
+        if (p.x >= pc.size.x || p.y >= pc.size.y) continue;
+        const vec4 own = texelFetch(sampler2D(source, any_sampler), p, 0);
+        float mask = c.y;
+        if (!(shortcut && same)) {
+            // The game's arithmetic: the centre's reciprocal (from the pixel's own texel, decoded as the tile's), the
+            // samples' linear depths (the products) from the tile.
+            precise float inv_c = 1.0 / (pc.c0 - decode(own));
+            precise float zc = k * inv_c;
+            precise float zc2 = zc * zc;
+            precise float spread = 0.693147182464599609375 * zc2;
+            precise float inv_spread = 1.0 / spread;
+            precise float sum = 1.0;
+            precise float masked = c.y;
+            [[unroll]] for (int j = 0; j < 12; ++j) {
+                const float w = pc.weight[j >> 2][j & 3];
+                precise float dz = fma(k, inv_c, -s[j].x);
+                precise float q = dz * (-dz);
+                precise float e = exp2((100.0 * q) * inv_spread);
+                precise float we = w * e;
+                sum = fma(w, e, sum);
+                masked = fma(s[j].y, we, masked);
+            }
+            precise float m = masked * (1.0 / sum);
+            mask = m;
+        }
+        // The game's pixel shader hands its colour to the colour target as half floats rounded toward zero (an RGBA8
+        // target's export: v_cvt_pkrtz_f16_f32), which the target then rounds to its 8 bits; our store rounds the
+        // float itself. The mask cut to a half's 11 significant bits the same way - below a half's normal range the
+        // value is under a 64th of a level either way, so level 0 both - so the target gets the game's level: a
+        // mask just past a level's midpoint otherwise came out a level above the game's.
+        mask = uintBitsToFloat(floatBitsToUint(mask) & 0xffffe000u);
+        imageStore(target, p, vec4(own.xyz, mask));
+    }
+}

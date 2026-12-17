@@ -1308,6 +1308,30 @@ bool depth_copy_available_locked();
 // `depth_layout`: the layout the depth image is in (rt_set_layout_locked), which its sampled descriptor names.
 bool depth_copy_record_locked(VkImage depth, VkFormat depth_format, VkImage dst, std::uint32_t width, std::uint32_t height,
                               VkImageLayout depth_layout = VK_IMAGE_LAYOUT_GENERAL);
+// The shadow mask's depth-aware blur as a compute pass of ours (shadow_blur.cpp,
+// shaders/shadow_blur.comp) in place of a draw of the game's 061fbbf6+11ffdfb5:
+// its constants, a draw a pass.
+struct ShadowBlurPush {
+    std::int32_t size[2];   // the target's (and the source's)
+    std::int32_t radius;    // the farthest tap along either axis, in texels (at most 4: the shader's apron)
+    std::int32_t shortcut;  // 1: every weight finite and not negative (a neighbourhood of one mask keeps it)
+    float c0, c1;           // the depth's decode: linear -c1 / (c0 - depth)
+    float pad[2];
+    float weight[12];       // taps 1-12's weights
+    std::int32_t offset[12];  // taps 1-12's offsets in texels: x in bits 0-15, y in 16-31 (signed)
+};
+static_assert(sizeof(ShadowBlurPush) == 128, "the pass's push constants");
+int shadow_blur_mode();  // BBHOST_SHADOW_BLUR: 0 the game's draws, 1 ours (default), 2 compare
+bool shadow_blur_available_locked();
+// Outside a pass: `source` sampled in `source_layout`, `target` (STORAGE usage) written in GENERAL; the barriers are the caller's.
+bool shadow_blur_record_locked(VkImageView source, VkImageLayout source_layout, VkImageView target, const ShadowBlurPush& push);
+// Compare mode: the image of its own a pass writes beside the game's draw (R8G8B8A8, STORAGE and SAMPLED; `which` 0 or
+// 1, the frame's first or second); `initialised` false the first time (its layout UNDEFINED).
+// Compare mode: the game's draw's target against our pass's image (both sampled in GENERAL), as UNORM8 levels; the
+// counts so far.
+void shadow_blur_compare_record_locked(VkImageView game, VkImageView ours, std::uint32_t width, std::uint32_t height, int which);
+std::string shadow_blur_compare_report_locked();
+bool shadow_blur_scratch_locked(int which, std::uint32_t width, std::uint32_t height, VkImage* image, VkImageView* view, bool* initialised);
 bool untile_gpu_available_locked();
 void untile_gpu_record_locked(const UntileGpuPass& pass);
 // A compare run's pair (BBHOST_GPU_UNTILE=2): the GPU's untile and the CPU's

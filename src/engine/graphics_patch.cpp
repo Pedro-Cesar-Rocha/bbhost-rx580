@@ -1302,6 +1302,18 @@ GUEST_ABI std::int64_t yebis_record_hook(std::uint64_t, const std::uint64_t* sav
         const std::int32_t off = 0;
         std::memcpy(g_post_block + kDofEnable, &off, 4);
     }
+    // Motion blur off (the setting, Performance mode, rebuilt motion vectors):
+    // YEBIS's own switch, every view (kBlurOn), as depth of field's. The blur's
+    // shader patch (host/shader_patch.cpp) makes it write the centre sample, so
+    // with the switch on the effect still ran for a picture the same as
+    // without it: the velocity packed at half the output size
+    // (7ea47480+d3c8bb21) and the picture copied twice at the output size
+    // (7d668276+e0305cef) - 0.67 ms of an RX 580's frame at 2560x1440. A look
+    // that turns the blur on writes the switch after this (apply_look).
+    if (!g_blur_setting.load(std::memory_order_relaxed)) {
+        const std::int32_t off = 0;
+        std::memcpy(g_post_block + kBlurOn, &off, 4);
+    }
     for (int i = 0; i < g_post_poke.n; ++i) {
         std::memcpy(g_post_block + g_post_poke.off[i], &g_post_poke.value[i], 4);
     }

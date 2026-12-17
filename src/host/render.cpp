@@ -2305,6 +2305,21 @@ void rt_take_generation(RtImage& r, std::uint32_t gen) {
     r.dead_ms = r.dead_after = r.dead_memory = 0;
 }
 
+// Colour targets a compute pass of ours writes in place of a draw of the game's
+// (the shadow mask's blur: shadow_blur_native_locked), by base: made with
+// STORAGE usage - one made before without it is made again at its next lookup,
+// its pixels kept. Under g.mu.
+std::unordered_set<std::uint64_t> g_rt_storage_wanted;
+// Whether a colour target of `format` can be made with STORAGE usage (its own format stored to).
+bool rt_storage_format(VkFormat format) {
+    static std::unordered_map<int, bool> known;  // under g.mu
+    const auto it = known.find(static_cast<int>(format));
+    if (it != known.end()) return it->second;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(g.phys, format, &fp);
+    return known[static_cast<int>(format)] = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+}
+
 RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std::uint32_t height, bool depth,
                   std::uint32_t layers = 1, std::uint64_t slice_bytes = 0, std::uint32_t gen = 0) {
     // Copies left unmade (BBHOST_COPY_ELIDE): a draw binding a pending copy's source
@@ -2413,8 +2428,11 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         RtImage& r = it->second;
         // A draw into slice k of a layered target names SLICE_MAX = k (a cube's
         // faces are drawn one slice at a time), so fewer slices than the image
-        // has is the same target.
-        if (r.format == format && r.width == width && r.height == height && r.layers >= layers) {
+        // has is the same target - unless a pass of ours now stores to it and
+        // it was made without STORAGE usage (g_rt_storage_wanted).
+        const bool storage_short = !depth && !r.storage && !g_rt_storage_wanted.empty() && g_rt_storage_wanted.count(base) &&
+                                   rt_storage_format(format);
+        if (r.format == format && r.width == width && r.height == height && r.layers >= layers && !storage_short) {
             if (!r.slice_bytes) r.slice_bytes = slice_bytes;
             apply_pending_clear(r);
             rt_written(r);
@@ -2425,7 +2443,16 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         // pixels may be carried into the new one.
         if (r.view_clear) view_clear_apply_locked(r, kVcwReplaced);
         g.rt_replacements.fetch_add(1);
-        if (r.format == format && r.width == width && r.height == height) {
+        if (storage_short && r.format == format && r.width == width && r.height == height && r.layers >= layers) {
+            // The same target, now written by a compute pass of ours too: made again with STORAGE usage, every layer
+            // and its pixels kept (as a grown target's).
+            host_log("render: target 0x%llx %ux%u format %d made again with STORAGE usage for a compute pass of ours (pixels kept)",
+                     static_cast<unsigned long long>(base), width, height, static_cast<int>(format));
+            layers = r.layers;
+            grown_from = r;
+            grow = true;
+            if (!slice_bytes) slice_bytes = r.slice_bytes;
+        } else if (r.format == format && r.width == width && r.height == height) {
             // More slices than before: the faces drawn so far survive. On a
             // cube's first frame this happens once per face.
             static std::atomic<int> logs{0};
@@ -2507,6 +2534,12 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                 (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    // A target a compute pass of ours stores to (g_rt_storage_wanted). Its views in the other formats of its list are
+    // sampled ones, narrowed to that (textures.cpp narrow_sampled_view_usage); its attachment views are its own format.
+    if (!depth && !g_rt_storage_wanted.empty() && g_rt_storage_wanted.count(base) && rt_storage_format(format)) {
+        ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        r.storage = true;
+    }
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     r.create_flags = ici.flags;
     r.usage = ici.usage;
@@ -12429,8 +12462,9 @@ const char* draw_vertex_ids(const GpuDraw& d, std::uint32_t n, std::uint32_t* id
 }
 // Phase 2's question for colour target t (host/full_write.h), from the draw's state, the bound pipeline's pixel shader and,
 // for the screen-space quad, its vertices as the vertex input reads them.
+// `quad_vs`: the caller knows the vertex shader passes v4..v7 on as the position (as known_quad_vs's do).
 full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline& bound, const GpuDraw& d, const VertexInputPlan* vi,
-                                   const std::string& name) {
+                                   const std::string& name, bool quad_vs = false) {
     full_write::Input in;
     const RtImage& r = *s.color[t];
     in.width = r.width;
@@ -12459,8 +12493,9 @@ full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline&
     in.sc_w = s.scissor.extent.width;
     in.sc_h = s.scissor.extent.height;
     // The viewport transform as Vulkan's: x and y scaled and offset, z too, and divided by w (PA_CL_VTE_CNTL 0x43f).
-    in.known_vs = known_quad_vs(name) && vi && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw && !s.domain_level;
-    if (known_quad_vs(name) && !in.known_vs) {
+    const bool quad = quad_vs || known_quad_vs(name);
+    in.known_vs = quad && vi && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw && !s.domain_level;
+    if (quad && !in.known_vs) {
         note_quad_unknown(name, !vi ? "no vertex input" : s.vte_cntl != 0x43f ? "PA_CL_VTE_CNTL" : "geometry or tessellation stage", s.vte_cntl);
     }
     in.prim = s.rect ? full_write::kPrimRectList
@@ -16056,6 +16091,236 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
                  static_cast<int>(dst.format), static_cast<unsigned long long>(hle_video_flip_count()));
     }
     return true;
+}
+
+// The shadow mask's blur - the game's 061fbbf6+11ffdfb5, two full-screen draws a frame with the same 13 taps: from the
+// mask's target into a second one, then back into the first - as a compute pass of ours (shadow_blur.cpp), in order. The
+// draw is replaced where everything its pixel shader does is what the pass does: one colour target, R8G8B8A8_UNORM,
+// written whole with no blend and every channel (the full-write proof, as copy elision's) and no depth; one image, a
+// render target of the target's size other than it, viewed at level 0 of one, layer 0, in its format with an identity
+// swizzle, through a nearest sampler clamped to the edge; each pixel its own texel (texel_exact over the texture
+// coordinates the vertex stage passes on); the constants' 12 offsets whole texels, at most 4 away either way;
+// no dynamic resolution (its parts and bounds are not ours). A target made without STORAGE usage is drawn as asked
+// once and made again with it at its next lookup (g_rt_storage_wanted). Anything else: the game's draw.
+enum SbRefusal : int { kSbParts, kSbDrs, kSbTargets, kSbImages, kSbView, kSbSampler, kSbProof, kSbCoords, kSbConstants, kSbStorage,
+                       kSbQuery, kSbRecord, kSbRefusals };
+const char* const kSbNames[kSbRefusals] = {"a run part",       "dynamic resolution", "targets",  "images",  "view",   "sampler",
+                                           "full-write proof", "coordinates",        "constants", "storage", "a query", "recording"};
+std::uint64_t g_sb_refused[kSbRefusals] = {};  // under g.mu
+std::uint64_t g_sb_native = 0, g_sb_compared = 0;
+// Compare mode: a pass made beside the game's draw, compared once the draw is recorded (shadow_blur_after_draw).
+struct SbCompare {
+    std::uint64_t target = 0;
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    std::uint32_t width = 0, height = 0;
+    int which = 0;  // the frame's first draw or its second
+};
+thread_local SbCompare t_sb_compare;
+thread_local bool t_sb_compare_due = false;
+
+bool shadow_blur_native_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                               const GxStageRecords* gx_ps) {
+    const auto refuse = [&](int why, const char* detail) {
+        ++g_sb_refused[why];
+        static std::set<std::string> said;  // under g.mu: each reason and detail once
+        if (said.size() < 32 && said.insert(std::string(kSbNames[why]) + detail).second) {
+            host_log("render: the shadow mask's blur %s into 0x%llx drawn as asked: %s (%s; flip %llu)", pl.name.c_str(),
+                     static_cast<unsigned long long>(s.color[0] ? s.color[0]->base : 0), kSbNames[why], detail,
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+        return false;
+    };
+    // This frame at the whole size, no columns halved (the draw's scale is then 1 and its image's part read below).
+    if (drs_viewport_scale() < 1.0f || drs_viewport_checkerboard()) return refuse(kSbDrs, "this frame drawn smaller");
+    if (!s.color[0] || s.depth) return refuse(kSbTargets, !s.color[0] ? "no colour target 0" : "a depth target");
+    for (int k = 1; k < 8; ++k) {
+        if (s.color[k]) return refuse(kSbTargets, "another colour target");
+    }
+    RtImage& dst = *s.color[0];
+    if (dst.format != VK_FORMAT_R8G8B8A8_UNORM || dst.layers != 1 || dst.depth || hle_video_is_display_buffer(dst.base))
+        return refuse(kSbTargets, "not one layer of R8G8B8A8_UNORM");
+    if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return refuse(kSbImages, "not one image and one sampler");
+    const StageImages::Image& im = stages[1].images[0];
+    if (!im.resolved || !im.view || !stages[1].samplers[0]) return refuse(kSbImages, "image or sampler not resolved");
+    RtImage* const src = rt_at_locked(image_base(im));
+    if (!src || src == &dst || src->depth || src->width != dst.width || src->height != dst.height || src->layers != 1)
+        return refuse(kSbImages, "not another render target of the target's size");
+    if (!drs_viewport_part(src->base).whole()) return refuse(kSbDrs, "its image holds a part");
+    ViewRecord vr;
+    if (!describe_view_locked(im.view, vr)) return refuse(kSbView, "view not known");
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+    if (vr.image != src->image || vr.view_info.format != VK_FORMAT_R8G8B8A8_UNORM || sr.baseMipLevel != 0 || sr.levelCount != 1 ||
+        sr.baseArrayLayer != 0 || sr.layerCount != 1 || !identity(vr.view_info.components.r, VK_COMPONENT_SWIZZLE_R) ||
+        !identity(vr.view_info.components.g, VK_COMPONENT_SWIZZLE_G) || !identity(vr.view_info.components.b, VK_COMPONENT_SWIZZLE_B) ||
+        !identity(vr.view_info.components.a, VK_COMPONENT_SWIZZLE_A)) {
+        return refuse(kSbView, "not the source's own image at level 0 of one, layer 0, R8G8B8A8_UNORM, identity swizzle");
+    }
+    VkSamplerCreateInfo sci{};
+    if (!describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter != VK_FILTER_NEAREST || sci.minFilter != VK_FILTER_NEAREST ||
+        sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates || sci.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+        sci.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) {
+        return refuse(kSbSampler, "not a nearest sampler clamped to the edge");
+    }
+    // 061fbbf6's vertex stage passes v4..v7 on as the position and v8..v9 as the pixel stage's input 1, as 0b0acf50's.
+    full_write::Input in = full_write_input(s, 0, pl, d, vi, pl.name, true);
+    in.area_w = dst.width;
+    in.area_h = dst.height;
+    // The pipeline's own rules are in; a variant it may be bound with instead (its lean one) adds its own. A lean
+    // pipeline has none.
+    const bool lean_possible =
+        !pl.lean && g.cb_lean && !pl.tess_native && !pl.gs_native && (!pl.vs.meta().buffers.empty() || !pl.ps.meta().buffers.empty());
+    if (!pl.lean && pl.lean_variant && !pl.lean_variant->failed) {
+        pipeline_ps_rules(*pl.lean_variant, in.discard, in.branches);
+    } else if (lean_possible) {
+        in.variant_unknown = true;
+    }
+    if (const int fail = full_write::check(in); fail != full_write::kNone) return refuse(kSbProof, full_write::fail_name(fail));
+    // The texture coordinates: the vertex stage's second element (061fbbf6 passes it on as the pixel stage's input 1).
+    const gcn::VertexElement* uv = nullptr;
+    for (const gcn::VertexElement& e : vi->elements) {
+        if (e.location == 1 && e.count >= 2) uv = &e;
+    }
+    std::uint32_t ids[6];
+    if (!uv) return refuse(kSbCoords, "no vertex element 1");
+    if (draw_vertex_ids(d, in.vertices, ids) || !served_fixed(*vi, *uv, ids[0], in.vertices)) return refuse(kSbCoords, "their bytes not the GPU's");
+    float coords[6][2];
+    for (std::uint32_t v = 0; v < in.vertices; ++v) {
+        float c[4];
+        if (const char* why = read_vertex_element(*vi, *uv, ids[v], c)) return refuse(kSbCoords, why);
+        coords[v][0] = c[0];
+        coords[v][1] = c[1];
+    }
+    if (!full_write::texel_exact(in, coords)) return refuse(kSbCoords, "not each pixel's own texel");
+    if (!occlusion_draw_plain()) return refuse(kSbQuery, "an occlusion query or a predicate");
+    // The constants (cbBlurParam): the pixel stage's buffer of 51 dwords or more, by its V# as the draw resolves it.
+    const gcn::TranslateResult& meta = pl.ps.meta();
+    std::uint64_t cb = 0;
+    for (std::size_t i = 0; i < meta.buffers.size() && !cb; ++i) {
+        const gcn::BufferBinding& b = meta.buffers[i];
+        if (b.pointer || b.indexed || b.ranged || b.written || b.max_dw < 51) continue;
+        const GxStagePlan* plan = gx_ps && g_binding_plans ? &stage_plan(meta, *gx_ps) : nullptr;
+        std::uint32_t words[4] = {};
+        if (resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, s.ps_user, gx_ps, 2, words))
+            cb = static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1] & 0xff) << 32);
+    }
+    if (!cb || !hle_kernel_va_mapped(cb, 51 * 4)) return refuse(kSbConstants, "no constant buffer of 51 dwords");
+    float f[51];
+    std::memcpy(f, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cb)), sizeof(f));
+    ShadowBlurPush push{};
+    push.size[0] = static_cast<std::int32_t>(dst.width);
+    push.size[1] = static_cast<std::int32_t>(dst.height);
+    push.c0 = f[0];
+    push.c1 = f[1];
+    for (int j = 0; j < 12; ++j) {
+        const float ox = f[4 + 4 * j] * static_cast<float>(dst.width), oy = f[5 + 4 * j] * static_cast<float>(dst.height);
+        if (!std::isfinite(ox) || !std::isfinite(oy) || std::fabs(ox) > 64.0f || std::fabs(oy) > 64.0f) return refuse(kSbConstants, "an offset past 64 texels");
+        const std::int32_t kx = static_cast<std::int32_t>(std::lrint(ox)), ky = static_cast<std::int32_t>(std::lrint(oy));
+        // A point sample at the pixel's centre plus the offset lands in texel + k while the offset is within a quarter
+        // texel of k.
+        if (std::fabs(ox - static_cast<float>(kx)) > 0.25f || std::fabs(oy - static_cast<float>(ky)) > 0.25f)
+            return refuse(kSbConstants, "an offset not whole texels");
+        push.radius = std::max({push.radius, std::abs(kx), std::abs(ky)});
+        push.offset[j] = static_cast<std::int32_t>((static_cast<std::uint32_t>(kx) & 0xffffu) | (static_cast<std::uint32_t>(ky) << 16));
+        push.weight[j] = f[6 + 4 * j];
+    }
+    if (push.radius > 4) return refuse(kSbConstants, "a tap past 4 texels");
+    push.shortcut = 1;
+    for (int j = 0; j < 12; ++j)
+        if (!(std::isfinite(push.weight[j]) && push.weight[j] >= 0.0f)) push.shortcut = 0;
+    static int told = 0;  // under g.mu
+    if (told++ < 1) {
+        std::string taps;
+        for (int j = 0; j < 12; ++j) {
+            char t[48];
+            std::snprintf(t, sizeof(t), " (%d %d) %g", static_cast<std::int16_t>(push.offset[j] & 0xffff), push.offset[j] >> 16,
+                          static_cast<double>(push.weight[j]));
+            taps += t;
+        }
+        host_log("render: the shadow mask's blur %ux%u: depth decode %g %g, taps%s", dst.width, dst.height, static_cast<double>(push.c0),
+                 static_cast<double>(push.c1), taps.c_str());
+    }
+    const bool compare = shadow_blur_mode() == 2;
+    if (!compare && !dst.storage) {
+        if (!rt_storage_format(dst.format)) return refuse(kSbStorage, "its format cannot be stored to");
+        g_rt_storage_wanted.insert(dst.base);
+        return refuse(kSbStorage, "made without STORAGE usage: made again with it at its next lookup");
+    }
+    if (!shadow_blur_available_locked()) return refuse(kSbRecord, "no pipeline");
+    VkImage scratch = VK_NULL_HANDLE;
+    VkImageView scratch_view = VK_NULL_HANDLE;
+    bool scratch_init = false;
+    static unsigned compares = 0;  // under g.mu: the frame's two draws in turn
+    const int which = static_cast<int>(compares++ & 1);
+    if (compare && !shadow_blur_scratch_locked(which, dst.width, dst.height, &scratch, &scratch_view, &scratch_init))
+        return refuse(kSbRecord, "no image to compare in");
+    begin_recording_locked();
+    if (src->view_clear) view_clear_apply_locked(*src);
+    if (!compare && dst.view_clear) view_clear_apply_locked(dst);
+    render_end_pass_locked();
+    // The source in the layout its sampled view names; the target in GENERAL, its old pixels let go (all of it is written).
+    depth_layouts_for_images_locked(stages, 2, nullptr, nullptr);
+    if (!compare) {
+        if (dst.managed_layout) {
+            rt_set_layout_locked(dst, VK_IMAGE_LAYOUT_GENERAL, true);
+        } else {
+            ensure_initialised(dst);
+        }
+    }
+    // Every write before it (the mask's draw, a copy's), and every read of the target (the last frame's lighting).
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    ib.oldLayout = scratch_init ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = scratch;
+    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, compare ? 1 : 0, &ib);
+    static const std::string name = "shadow-blur";  // BBHOST_GPU_PROFILE: an entry of its own
+    if (g.profile) profile_begin_locked(&name);
+    const bool recorded = shadow_blur_record_locked(im.view, sampled_view_layout(im.view), compare ? scratch_view : dst.view, push);
+    if (g.profile) profile_end_locked();
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    if (!recorded) return refuse(kSbRecord, "no descriptor set");
+    if (compare) {
+        t_sb_compare = SbCompare{dst.base, scratch, scratch_view, dst.width, dst.height, which};
+        t_sb_compare_due = true;
+        return false;  // the game's draw, as asked; compared after it
+    }
+    // What a draw that wrote all of the target leaves.
+    dst.initialised = true;
+    dst.fill_last = false;
+    if (g_pending_clears.erase(dst.base)) ++g_pending_gen;
+    t_elide_drawn = true;
+    if (++g_sb_native == 1 || g_sb_native % 20000 == 0) {
+        std::string refused;
+        for (int k = 0; k < kSbRefusals; ++k) {
+            if (g_sb_refused[k]) refused += std::string(refused.empty() ? "" : ", ") + kSbNames[k] + " " + std::to_string(g_sb_refused[k]);
+        }
+        host_log("render: the shadow mask's blur by our compute pass: %llu passes (0x%llx from 0x%llx this one); drawn as asked: %s",
+                 static_cast<unsigned long long>(g_sb_native), static_cast<unsigned long long>(dst.base),
+                 static_cast<unsigned long long>(src->base), refused.empty() ? "none" : refused.c_str());
+    }
+    return true;
+}
+
+// Compare mode: after the game's draw (host_gpu_draw), its target against our pass's image of the same source.
+void shadow_blur_after_draw() {
+    if (!t_sb_compare_due) return;
+    t_sb_compare_due = false;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    RtImage* r = rt_at_locked(t_sb_compare.target);
+    if (!r || r->width != t_sb_compare.width || r->height != t_sb_compare.height) return;
+    rt_set_layout_locked(*r, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: compared in GENERAL
+    shadow_blur_compare_record_locked(r->view, t_sb_compare.view, t_sb_compare.width, t_sb_compare.height, t_sb_compare.which);
+    if (++g_sb_compared % 600 == 0) host_log("render: the shadow mask's blur against ours: %s", shadow_blur_compare_report_locked().c_str());
 }
 
 // compare: after an in-order draw (host_gpu_draw, its packet handed over), the canaries of the targets it was proven to
@@ -22998,7 +23263,10 @@ bool host_gpu_draw(const GpuDraw& d) {
     // Copy elision's compare: the canaries of the targets the draw was proven to write whole, counted once it is
     // recorded (its packet handed over) - before a run's parts follow it.
     struct CanaryAfter {
-        ~CanaryAfter() { copy_elide_canary_after_draw(); }
+        ~CanaryAfter() {
+            copy_elide_canary_after_draw();
+            shadow_blur_after_draw();  // its compare mode's
+        }
     } canary_after;
     const ResolveKind resolve_kind(d.gx_token ? (d.gx_token_kind ? d.gx_token_kind : "token draw") : "packet draw");
     // The windows given since the last draw are this one's (host_gpu_draw_window).
@@ -25245,6 +25513,15 @@ static bool draw_impl(const GpuDraw& d) {
     }
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
     if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
+    // The shadow mask's blur as a compute pass of ours (shadow_blur_native_locked), in order: a run part stops for it.
+    if (shadow_blur_mode() && pl.name.size() >= 17 && pl.name.compare(0, 17, "061fbbf6+11ffdfb5") == 0 && use_vertex_input) {
+        if (part) {
+            ++g_sb_refused[kSbParts];
+            if (run_part_stop(kRunStopOrder)) return false;
+        } else if (shadow_blur_native_locked(s, d, pl, &vertex_input, stage_images, gx_stage[1])) {
+            return true;
+        }
+    }
     draw_stamp.to(kRenderCostPrefetch);
     // Render scale (engine/render_scale.cpp): the scene is the render size and
     // YEBIS's copy of it - the post chain's first pass, at the output size -

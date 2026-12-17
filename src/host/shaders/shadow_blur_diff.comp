@@ -1,0 +1,41 @@
+#version 450
+// The shadow mask's blur's compare mode (host/shadow_blur.cpp): the game's
+// draw's target against our pass's image of the same source, as UNORM8 levels
+// - the texels that differ, those by more than one level, and the largest
+// difference a channel - into the slot's eight counters (the buffer bound
+// whole), and the alpha's differences by level into counters of all compares.
+//
+// Compiled offline (tools/build_shaders.sh) into shadow_blur_diff.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D image_a;
+layout(set = 0, binding = 1) uniform texture2D image_b;
+layout(set = 0, binding = 2) uniform sampler any_sampler;
+layout(set = 0, binding = 3, std430) buffer Result {
+    uint counts[];
+};
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint slot;
+    uint slots;
+};
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= int(width) || xy.y >= int(height)) return;
+    const ivec4 a = ivec4(round(texelFetch(sampler2D(image_a, any_sampler), xy, 0) * 255.0));
+    const ivec4 b = ivec4(round(texelFetch(sampler2D(image_b, any_sampler), xy, 0) * 255.0));
+    const ivec4 d = abs(a - b);
+    if (all(equal(d, ivec4(0)))) return;
+    const uint at = slot * 8u;
+    atomicAdd(counts[at], 1u);
+    if (max(max(d.x, d.y), max(d.z, d.w)) > 1) atomicAdd(counts[at + 1u], 1u);
+    for (int c = 0; c < 4; ++c) {
+        if (d[c] != 0) atomicMax(counts[at + 2u + uint(c)], uint(d[c]));
+    }
+    // Past the slots (`slots` of them), for every compare: the alpha's differences by the second image's level, the
+    // first image's above (256 counters) or below (the next 256).
+    if (d.w != 0) atomicAdd(counts[slots * 8u + (a.w > b.w ? 0u : 256u) + uint(b.w)], 1u);
+}

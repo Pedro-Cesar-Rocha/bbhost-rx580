@@ -9,11 +9,12 @@
 //
 // Motion blur: the game's own switch for it (the +0x2969 bool the renderer's
 // constructor sets, which the shadPS4 community patch clears) blows the frame
-// out in this renderer, for a reason not yet found. So the game keeps its
-// motion blur pass, and when the
-// setting is off that pass writes every pixel through unblurred: YEBIS's blur
+// out in this renderer, for a reason not yet found. With the setting off,
+// YEBIS's own switch for the effect (the post block's +0x1dc,
+// engine/graphics_patch.cpp) is cleared each view, so none of its passes run;
+// this patch is what is left if a view's blur runs anyway: YEBIS's blur
 // (e0305cef) blurs only where |vx| + |vy| >= C#[0x2f2], and the patch makes
-// that compare always false.
+// that compare always false, so the pass writes every pixel through unblurred.
 //
 // (Depth of field is not a patch here: its setting clears YEBIS's own enable
 // each view - engine/graphics_patch.cpp - so none of its passes run.)
