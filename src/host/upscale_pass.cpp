@@ -137,6 +137,9 @@ std::uint32_t g_w = 0, g_h = 0;     // the render size: the scene's, the motion'
 std::uint32_t g_ow = 0, g_oh = 0;   // the output size: the picture's
 bool g_scaled = false;              // the picture is larger than the scene: YEBIS's copy reads it (render scale)
 bool g_output_ready = false;        // a picture of this size was written
+bool g_cb_direct = false;           // this rebuild's picture stays in g_output for YEBIS's copy (upscale_pass_cb_direct_locked)
+RtImage* g_cb_into = nullptr;       // and goes into YEBIS's copy's target instead (upscale_pass_cb_into_locked)
+bool g_cb_into_done = false;        // the last rebuild wrote it there
 float g_mip_bias = 0.0f;            // the camera's draws' texture LOD bias for this method, quality and size (upscale_pass_mip_bias_locked)
 VkImage g_depth_for = VK_NULL_HANDLE;  // the depth image g_depth_view is of
 VkImageView g_depth_view = VK_NULL_HANDLE;
@@ -1209,13 +1212,15 @@ bool record_checkerboard(VkCommandBuffer cb, const RtImage& scene, VkImageView d
     if (!set) return false;
     OwnImage &read = g_cb_hist[g_cb_read], &write = g_cb_hist[g_cb_read ^ 1];
     const bool no_history = reset || !read.initialised || !g_cb_ran || !g_cb_hist_w || !g_cb_hist_h;
+    // YEBIS's copy's own target in g_output's place (upscale_pass_cb_into_locked), put in GENERAL by the caller.
+    RtImage* const into = g_cb_into && g_cb_into->width == grid_w && g_cb_into->height == grid_h && grid_w == g_w && grid_h == g_h ? g_cb_into : nullptr;
     const VkDescriptorImageInfo infos[kCbBindings - 1] = {
         {VK_NULL_HANDLE, scene.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, no_history ? scene.view : read.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, velo ? velo : scene.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, depth, depth_layout},
         {g_taa_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
-        {VK_NULL_HANDLE, g_output.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, into ? into->view : g_output.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, write.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, g_cap_map_view ? g_cap_map_view : scene.view,
          g_cap_map_view ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
@@ -1249,7 +1254,7 @@ bool record_checkerboard(VkCommandBuffer cb, const RtImage& scene, VkImageView d
     pc.grid[0] = static_cast<std::int32_t>(grid_w);
     pc.grid[1] = static_cast<std::int32_t>(grid_h);
     pc.grid[2] = drs_viewport_cb_phase();
-    pc.grid[3] = no_history ? 1 : 0;
+    pc.grid[3] = (no_history ? 1 : 0) | (into ? 2 : 0);
     pc.hist[0] = static_cast<float>(no_history ? grid_w : g_cb_hist_w);
     pc.hist[1] = static_cast<float>(no_history ? grid_h : g_cb_hist_h);
     pc.hist[2] = static_cast<float>(g_w);
@@ -1258,8 +1263,16 @@ bool record_checkerboard(VkCommandBuffer cb, const RtImage& scene, VkImageView d
     pc.parts[1] = velo_part.y;
     pc.parts[2] = static_cast<float>(grid_w / 2);  // the capture, drawn through the depth's viewport: the half grid
     pc.parts[3] = static_cast<float>(grid_h);
-    barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    if (into) {
+        // Every read of it before (the last frame's post chain), every write (its clear).
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    } else {
+        barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    }
     barrier(cb, write.image, VK_IMAGE_ASPECT_COLOR_BIT, write.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_cb_pipeline);
@@ -1268,6 +1281,13 @@ bool record_checkerboard(VkCommandBuffer cb, const RtImage& scene, VkImageView d
     vkCmdDispatch(cb, (grid_w + 7) / 8, (grid_h + 7) / 8, 1);
     barrier(cb, write.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT);
+    if (into) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    g_cb_into_done = into != nullptr;
     write.initialised = true;
     g_cb_read ^= 1;
     g_cb_hist_w = grid_w;
@@ -2415,6 +2435,19 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                      static_cast<unsigned long long>(depth.base), g_w, g_h, g_ow, g_oh);
         return true;
     }
+    // Checkerboard rendering, the rebuild run from YEBIS's copy (the scene's
+    // only reader after it): the copy samples the picture where it is
+    // (render.cpp) - the scene's part said whole for the copy's parameters,
+    // which the copy alone reads - and the scene keeps its half columns until
+    // the next frame draws it again: 16 bytes a pixel of copying left out
+    // (~0.3 ms at 2560x1440 on an RX 580).
+    if (checker && g_cb_direct && grid_w == g_w && grid_h == g_h) {
+        drs_viewport_wrote(scene.base, DrsPart{scene_part.y, scene_part.y});
+        static bool told = false;
+        if (!told) host_log("checkerboard: the rebuilt picture sampled by YEBIS's copy where it is, not copied back into the scene");
+        told = true;
+        return true;
+    }
     // Its picture into the scene.
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2757,6 +2790,18 @@ VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t
     // as the setting is now.
     return g_picture_view ? g_picture_view : g_output.view;
 }
+
+VkImageView upscale_pass_cb_picture_locked(std::uint32_t scene_w, std::uint32_t scene_h) {
+    if (g_scaled || !g_output.view || !g_output.initialised || !g_cb_ran || scene_w != g_w || scene_h != g_h) return VK_NULL_HANDLE;
+    return g_picture_view ? g_picture_view : g_output.view;
+}
+void upscale_pass_cb_direct_locked(bool on) { g_cb_direct = on; }
+void upscale_pass_cb_into_locked(RtImage* into) {
+    // Not where something after the rebuild reads its picture in g_output: the sharpening, a test's view, frame
+    // generation, a plugin's hooks.
+    g_cb_into = sharpness_now() > 0.0f || test_view() || framegen_active() || render_hooks_on() ? nullptr : into;
+}
+bool upscale_pass_cb_into_done() { return g_cb_into_done; }
 
 bool upscale_camera_noted() { return g_cam_noted; }
 

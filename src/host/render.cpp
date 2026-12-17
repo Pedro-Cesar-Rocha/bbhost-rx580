@@ -16304,8 +16304,6 @@ bool shadow_blur_native_locked(const DrawState& s, const GpuDraw& d, const GfxPi
         }
         return false;
     };
-    // This frame at the whole size, no columns halved (the draw's scale is then 1 and its image's part read below).
-    if (drs_viewport_scale() < 1.0f || drs_viewport_checkerboard()) return refuse(kSbDrs, "this frame drawn smaller");
     if (!s.color[0] || s.depth) return refuse(kSbTargets, !s.color[0] ? "no colour target 0" : "a depth target");
     for (int k = 1; k < 8; ++k) {
         if (s.color[k]) return refuse(kSbTargets, "another colour target");
@@ -16319,7 +16317,20 @@ bool shadow_blur_native_locked(const DrawState& s, const GpuDraw& d, const GfxPi
     RtImage* const src = rt_at_locked(image_base(im));
     if (!src || src == &dst || src->depth || src->width != dst.width || src->height != dst.height || src->layers != 1)
         return refuse(kSbImages, "not another render target of the target's size");
-    if (!drs_viewport_part(src->base).whole()) return refuse(kSbDrs, "its image holds a part");
+    // Dynamic resolution, checkerboard rendering (host/drs_viewport.h): the draw into this frame's part of its target
+    // (a scene image), its image's picture in the same part. Its viewport the part's size, the coordinates over it read
+    // the image at (uv + offset) x part, clamped half a texel inside the part's edges: at pixel p of the part, texel
+    // p + floor(0.5 + k x part) for an offset of k texels of the whole size, each way - whole texels again, where the
+    // part is whole pixels.
+    DrsPart part;
+    if (drs_viewport_on() && drs_viewport_scene_image(dst.base, dst.width, dst.height)) part = DrsPart{drs_viewport_scale_x(), drs_viewport_scale()};
+    {
+        const DrsPart read = drs_viewport_part(src->base);
+        if (read.x != part.x || read.y != part.y) return refuse(kSbDrs, "its image's part not the draw's");
+    }
+    const float part_w = part.x * static_cast<float>(dst.width), part_h = part.y * static_cast<float>(dst.height);
+    if (part_w != std::floor(part_w) || part_h != std::floor(part_h) || part_w < 1.0f || part_h < 1.0f)
+        return refuse(kSbDrs, "its part not whole pixels");
     ViewRecord vr;
     if (!describe_view_locked(im.view, vr)) return refuse(kSbView, "view not known");
     const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
@@ -16382,8 +16393,8 @@ bool shadow_blur_native_locked(const DrawState& s, const GpuDraw& d, const GfxPi
     float f[51];
     std::memcpy(f, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cb)), sizeof(f));
     ShadowBlurPush push{};
-    push.size[0] = static_cast<std::int32_t>(dst.width);
-    push.size[1] = static_cast<std::int32_t>(dst.height);
+    push.size[0] = static_cast<std::int32_t>(part_w);
+    push.size[1] = static_cast<std::int32_t>(part_h);
     push.c0 = f[0];
     push.c1 = f[1];
     for (int j = 0; j < 12; ++j) {
@@ -16394,8 +16405,11 @@ bool shadow_blur_native_locked(const DrawState& s, const GpuDraw& d, const GfxPi
         // texel of k.
         if (std::fabs(ox - static_cast<float>(kx)) > 0.25f || std::fabs(oy - static_cast<float>(ky)) > 0.25f)
             return refuse(kSbConstants, "an offset not whole texels");
-        push.radius = std::max({push.radius, std::abs(kx), std::abs(ky)});
-        push.offset[j] = static_cast<std::int32_t>((static_cast<std::uint32_t>(kx) & 0xffffu) | (static_cast<std::uint32_t>(ky) << 16));
+        // In a part: the offset's texels there (above).
+        const std::int32_t px = part.x >= 1.0f ? kx : static_cast<std::int32_t>(std::floor(0.5f + static_cast<float>(kx) * part.x));
+        const std::int32_t py = part.y >= 1.0f ? ky : static_cast<std::int32_t>(std::floor(0.5f + static_cast<float>(ky) * part.y));
+        push.radius = std::max({push.radius, std::abs(px), std::abs(py)});
+        push.offset[j] = static_cast<std::int32_t>((static_cast<std::uint32_t>(px) & 0xffffu) | (static_cast<std::uint32_t>(py) << 16));
         push.weight[j] = f[6 + 4 * j];
     }
     if (push.radius > 4) return refuse(kSbConstants, "a tap past 4 texels");
@@ -16415,12 +16429,23 @@ bool shadow_blur_native_locked(const DrawState& s, const GpuDraw& d, const GfxPi
                  static_cast<double>(push.c1), taps.c_str());
     }
     const bool compare = shadow_blur_mode() == 2;
+    if (compare && !part.whole()) return refuse(kSbDrs, "compared only at the whole size");
     if (!compare && !dst.storage) {
         if (!rt_storage_format(dst.format)) return refuse(kSbStorage, "its format cannot be stored to");
         g_rt_storage_wanted.insert(dst.base);
         return refuse(kSbStorage, "made without STORAGE usage: made again with it at its next lookup");
     }
     if (!shadow_blur_available_locked()) return refuse(kSbRecord, "no pipeline");
+    // The part the target now holds, as the draw would note it (drs_viewport_draw_scale): a draw recorded ahead of the
+    // command order that would change it is drawn in order (the caller's draw, refused here).
+    if (!compare && drs_viewport_on()) {
+        const std::uint64_t base = dst.base;
+        const std::uint32_t w = dst.width, h = dst.height;
+        bool would_change = false;
+        const DrsPart noted = drs_viewport_draw_scale(&base, &w, &h, 1, run_part(), &would_change);
+        if (would_change) return refuse(kSbDrs, "its part would change ahead of the command order");
+        if (noted.x != part.x || noted.y != part.y) return refuse(kSbDrs, "its part not this frame's");
+    }
     VkImage scratch = VK_NULL_HANDLE;
     VkImageView scratch_view = VK_NULL_HANDLE;
     bool scratch_init = false;
@@ -16494,6 +16519,82 @@ void shadow_blur_after_draw() {
     rt_set_layout_locked(*r, VK_IMAGE_LAYOUT_GENERAL);  // colour layouts: compared in GENERAL
     shadow_blur_compare_record_locked(r->view, t_sb_compare.view, t_sb_compare.width, t_sb_compare.height, t_sb_compare.which);
     if (++g_sb_compared % 600 == 0) host_log("render: the shadow mask's blur against ours: %s", shadow_blur_compare_report_locked().c_str());
+}
+
+// Checkerboard rendering at the scene's size (upscale_pass_cb_into_locked): YEBIS's copy (0b0acf50+ccbf44a6: mrt0 =
+// max(0, c) of a point sample at LOD 0 of its image at param0 times the part's scale) of the rebuilt picture into its own
+// target, written by the rebuild itself and not drawn. Its target, or null where it must be drawn: one colour target,
+// R16G16B16A16_SFLOAT one layer of the picture's size, no depth or stencil written; one image (the picture, sampled
+// in the scene's place) through a nearest sampler; the draw proven to write all of the target and each pixel its own
+// texel (as copy_elide_point_copy_locked's); no query or predicate. A target made without STORAGE usage is drawn as
+// asked once and made again with it at its next lookup.
+const bool g_cb_into_on = [] {
+    const char* e = std::getenv("BBHOST_CB_INTO");
+    return !(e && e[0] == '0');
+}();
+RtImage* cb_into_target_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                               const RtImage& scene) {
+    const auto refuse = [&](const char* why) -> RtImage* {
+        static std::set<std::string> said;  // under g.mu
+        if (said.size() < 16 && said.insert(why).second)
+            host_log("checkerboard: YEBIS's copy %s drawn as asked: %s (flip %llu)", pl.name.c_str(), why, static_cast<unsigned long long>(hle_video_flip_count()));
+        return nullptr;
+    };
+    if (!vi) return refuse("no vertex input");
+    if (!s.color[0]) return refuse("no colour target 0");
+    for (int k = 1; k < 8; ++k) {
+        if (s.color[k]) return refuse("another colour target");
+    }
+    if (s.depth) {
+        GfxFixedState f;
+        fixed_raster_depth(s, f);
+        if ((f.depth_test && f.depth_write) || f.stencil_test) return refuse(f.stencil_test ? "stencil test" : "depth written");
+    }
+    RtImage& dst = *s.color[0];
+    if (dst.format != VK_FORMAT_R16G16B16A16_SFLOAT || dst.layers != 1 || dst.depth || dst.width != scene.width || dst.height != scene.height ||
+        hle_video_is_display_buffer(dst.base) || dst.base == scene.base)
+        return refuse("its target not one layer of R16G16B16A16_SFLOAT of the scene's size");
+    if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return refuse("not one image and one sampler");
+    VkSamplerCreateInfo sci{};
+    if (!stages[1].samplers[0] || !describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter != VK_FILTER_NEAREST ||
+        sci.minFilter != VK_FILTER_NEAREST || sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates)
+        return refuse("not a nearest sampler");
+    full_write::Input in = full_write_input(s, 0, pl, d, vi, pl.name);
+    in.area_w = dst.width;
+    in.area_h = dst.height;
+    if (s.depth) {
+        in.area_w = std::min(in.area_w, s.depth->width);
+        in.area_h = std::min(in.area_h, s.depth->height);
+    }
+    const bool lean_possible = g.cb_lean && !pl.tess_native && !pl.gs_native && (!pl.vs.meta().buffers.empty() || !pl.ps.meta().buffers.empty());
+    if (pl.lean_variant && !pl.lean_variant->failed) {
+        pipeline_ps_rules(*pl.lean_variant, in.discard, in.branches);
+    } else if (lean_possible && !pl.lean) {
+        in.variant_unknown = true;
+    }
+    if (const int fail = full_write::check(in); fail != full_write::kNone) return refuse(full_write::fail_name(fail));
+    const gcn::VertexElement* uv = nullptr;
+    for (const gcn::VertexElement& e : vi->elements) {
+        if (e.vdata == 8 && e.count >= 2) uv = &e;
+    }
+    std::uint32_t ids[6];
+    if (!uv) return refuse("no element in v8..v9");
+    if (draw_vertex_ids(d, in.vertices, ids) || !served_fixed(*vi, *uv, ids[0], in.vertices)) return refuse("their bytes not the GPU's");
+    float coords[6][2];
+    for (std::uint32_t v = 0; v < in.vertices; ++v) {
+        float c[4];
+        if (const char* why = read_vertex_element(*vi, *uv, ids[v], c)) return refuse(why);
+        coords[v][0] = c[0];
+        coords[v][1] = c[1];
+    }
+    if (!full_write::texel_exact(in, coords)) return refuse("not each pixel's own texel");
+    if (!occlusion_draw_plain()) return refuse("an occlusion query or a predicate");
+    if (!dst.storage) {
+        if (!rt_storage_format(dst.format)) return refuse("its format cannot be stored to");
+        g_rt_storage_wanted.insert(dst.base);
+        return refuse("made without STORAGE usage: made again with it at its next lookup");
+    }
+    return &dst;
 }
 
 // compare: after an in-order draw (host_gpu_draw, its packet handed over), the canaries of the targets it was proven to
@@ -24394,6 +24495,14 @@ struct UpscaleFrame {
     bool jittered = false;       // a draw had it since the last upscale
 };
 UpscaleFrame g_upscale;  // under g.mu
+// BBHOST_CB_DIRECT=0: checkerboard rendering's rebuilt picture copied back into
+// the scene for YEBIS's copy to sample, as before (upscale_pass_cb_picture_locked).
+const bool g_cb_direct_on = [] {
+    const char* e = std::getenv("BBHOST_CB_DIRECT");
+    return !(e && e[0] == '0');
+}();
+thread_local bool t_cb_direct = false;  // this draw is YEBIS's copy sampling the rebuilt picture
+thread_local RtImage* t_cb_into = nullptr;  // and its target, which the rebuild writes in its place (cb_into_target_locked)
 // A plugin's look (host/scene_look.h) takes the camera's draws as the
 // upscaler's jitter and mip bias do: those drawn with the scene's depth (the
 // G-buffer's, learned below at YEBIS's copy) that are not rect lists - the
@@ -25702,6 +25811,28 @@ static bool draw_impl(const GpuDraw& d) {
     // Its T# stays the scene's, so the call point below still finds the copy
     // reading the scene and runs the upscale before it. Without a picture (the
     // first frame, the upscaler off) the copy stretches the scene itself.
+    // Checkerboard rendering at the scene's size: YEBIS's copy, the scene's
+    // only reader after the rebuild, samples the rebuilt picture in its place,
+    // and the rebuild this draw runs (the call point below) leaves it there
+    // (upscale_pass_cb_picture_locked).
+    t_cb_direct = false;
+    t_cb_into = nullptr;
+    if (g_cb_direct_on && g_upscale.scene && pl.name == "0b0acf50+ccbf44a6" && !upscaler_method() && drs_viewport_checkerboard() &&
+        !render_scale_on()) {
+        for (StageImages::Image& im : stage_images[1].images) {
+            if (!im.resolved || image_base(im) != g_upscale.scene) continue;
+            if (const RtImage* scene = find_render_target(g_upscale.scene)) {
+                if (const VkImageView picture = upscale_pass_cb_picture_locked(scene->width, scene->height)) {
+                    im.view = picture;
+                    im.slot = 0;
+                    t_cb_direct = true;
+                    t_cb_into = g_cb_into_on ? cb_into_target_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images, *scene)
+                                             : nullptr;
+                }
+            }
+            break;
+        }
+    }
     if (g_upscale.scene && pl.name == "0b0acf50+ccbf44a6" && upscaler_method()) {
         for (StageImages::Image& im : stage_images[1].images) {
             if (!im.resolved || image_base(im) != g_upscale.scene) continue;
@@ -27978,8 +28109,21 @@ static bool draw_impl(const GpuDraw& d) {
                     run_part_stop(kRunStopOrder);
                     return false;
                 }
+                upscale_pass_cb_direct_locked(t_cb_direct);
+                if (t_cb_into) {
+                    // The copy's target in GENERAL, its old pixels let go (the rebuild writes all of it).
+                    if (t_cb_into->managed_layout) {
+                        rt_set_layout_locked(*t_cb_into, VK_IMAGE_LAYOUT_GENERAL, true);
+                    } else {
+                        ensure_initialised(*t_cb_into);
+                    }
+                    upscale_pass_cb_into_locked(t_cb_into);
+                }
                 const bool ran = upscale_pass_run_locked(*scene, *depth, u.jittered ? u.jx : 0.0f, u.jittered ? u.jy : 0.0f,
                                                          u.glow ? find_render_target(u.glow) : nullptr);
+                upscale_pass_cb_direct_locked(false);
+                upscale_pass_cb_into_locked(nullptr);
+                const bool into_done = ran && t_cb_into && upscale_pass_cb_into_done();
                 u.done_write = scene->last_write;
                 if (ran) u.ran_flip = hle_video_flip_count() + 1;
                 // Checkerboard rendering's rebuild made the scene's part whole
@@ -28002,6 +28146,20 @@ static bool draw_impl(const GpuDraw& d) {
                 else
                     upscaler_jitter(upscaler_method(), 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
                 u.jittered = false;
+                if (into_done) {
+                    // YEBIS's copy written by the rebuild (cb_into_target_locked): what a draw that wrote all of
+                    // its target leaves, and no draw.
+                    RtImage& dst = *t_cb_into;
+                    dst.initialised = true;
+                    dst.fill_last = false;
+                    if (g_pending_clears.erase(dst.base)) ++g_pending_gen;
+                    t_elide_drawn = true;
+                    static std::uint64_t n = 0;  // under g.mu
+                    if (++n == 1 || n % 20000 == 0)
+                        host_log("checkerboard: YEBIS's copy into 0x%llx written by the rebuild, not drawn (%llu times)",
+                                 static_cast<unsigned long long>(dst.base), static_cast<unsigned long long>(n));
+                    return true;
+                }
             }
         }
     }

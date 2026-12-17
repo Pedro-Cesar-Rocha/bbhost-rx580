@@ -2088,6 +2088,19 @@ void hud_hide_release_locked();
 // none (no upscale of that size has run, or the picture went back into the
 // scene).
 VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t scene_h);
+// Checkerboard rendering at the scene's own size: the rebuilt picture for
+// YEBIS's copy to sample in the scene's place (null: none of this size), and
+// the next rebuild, from that copy's draw, told to leave it there - not copied
+// back into the scene, which nothing else samples after it (BBHOST_CB_DIRECT=0:
+// copied back, as before).
+VkImageView upscale_pass_cb_picture_locked(std::uint32_t scene_w, std::uint32_t scene_h);
+void upscale_pass_cb_direct_locked(bool on);
+// And with `into` (YEBIS's copy's own target, R16G16B16A16_SFLOAT of the
+// picture's size, made with STORAGE usage, the copy proven a texel copy of the
+// whole of it): the rebuild writes the copy's result there itself and the copy
+// is not drawn (BBHOST_CB_INTO=0: drawn). Whether the last rebuild did.
+void upscale_pass_cb_into_locked(RtImage* into);
+bool upscale_pass_cb_into_done();
 // The texture LOD bias for the camera's draws while the upscaler runs (the
 // bridge's for its method, quality and output size); 0 otherwise, or with
 // BBHOST_UPSCALE_MIP_BIAS=0.

@@ -76,6 +76,11 @@ vec4 history_at(const vec2 pos) {
     return vec4(max(r / max(a + b + c + d + e, 1e-6), vec3(0.0)), dist);
 }
 bool surface(const float d) { return d > 0.0 && d < 100000.0; }
+// grid.w bit 1: `picture` is YEBIS's copy's own target, written here in the
+// copy's place - its pixel stage's max(0, c) of each channel, a NaN 0.
+vec4 for_picture(const vec4 c) {
+    return (grid.w & 2) == 0 ? c : vec4(c.x > 0.0 ? c.x : 0.0, c.y > 0.0 ? c.y : 0.0, c.z > 0.0 ? c.z : 0.0, c.w > 0.0 ? c.w : 0.0);
+}
 
 void main() {
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -87,7 +92,7 @@ void main() {
         const ivec2 t = ivec2(min(p.x >> 1, half_w - 1), p.y);
         const vec4 c = texelFetch(sampler2D(scene, any_sampler), t, 0);
         const float d = view_distance(texelFetch(sampler2D(depth_plane, any_sampler), t, 0).r);
-        imageStore(picture, p, c);
+        imageStore(picture, p, for_picture(c));
         imageStore(next_history, p, vec4(c.rgb, surface(d) ? d : 0.0));
         return;
     }
@@ -153,6 +158,6 @@ void main() {
             }
         }
     }
-    imageStore(picture, p, vec4(rgb, mean.a));
+    imageStore(picture, p, for_picture(vec4(rgb, mean.a)));
     imageStore(next_history, p, vec4(rgb, surface(d) ? d : 0.0));
 }
