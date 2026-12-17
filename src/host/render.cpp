@@ -30962,6 +30962,7 @@ struct Segment {
     std::uint64_t drs_key = 0;  // its members' (drs_viewport_key; ~0 when they differ)
     bool drs_full = false;
     std::vector<std::uint64_t> drs_base, drs_bits;  // the parts' entries its members went by (drs_viewport_deps_hold)
+    std::uint64_t drs_absent = DrsDeps::kNoAbsent;  // and the table's additions they read images it did not hold at
     // The members' notes, merged.
     std::vector<std::uint64_t> sampled;
     struct View {
@@ -31329,6 +31330,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.pass_key = head.notes.pass_key;
     sg.drs_key = head.notes.drs_key;
     sg.drs_full = false;
+    sg.drs_absent = DrsDeps::kNoAbsent;
     sg.drs_base.clear();
     sg.drs_bits.clear();
     sg.flip = head.flip;
@@ -31339,6 +31341,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         sg.flip = std::min(sg.flip, c.flip);
         sg.drs_key = drs_viewport_note_merge(sg.drs_key, ln.drs_key);
         sg.drs_full |= ln.drs.full;
+        sg.drs_absent = std::min(sg.drs_absent, ln.drs.absent);
         for (std::uint32_t i = 0; i < ln.drs.n; ++i) {
             bool noted = false;
             for (std::size_t j = 0; j < sg.drs_base.size() && !noted; ++j) noted = sg.drs_base[j] == ln.drs.base[i] && sg.drs_bits[j] == ln.drs.bits[i];
@@ -31620,7 +31623,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (!g.ok || !g.recording || !t_draw_windows.empty() || !t_given_windows.empty() || !list_config_ok_locked()) return fall(kSfOther);
     if (sg.flip + kListMaxAge < hle_video_flip_count()) return fall(kSfOld);
     float vp_dx = 0.0f;  // (as host_gpu_splice: its members moved onto this frame's columns moved across)
-    if (!drs_viewport_note_holds(sg.drs_key, g_seg_inline ? &vp_dx : nullptr) || sg.drs_full ||
+    if (!drs_viewport_note_holds(sg.drs_key, g_seg_inline ? &vp_dx : nullptr) || sg.drs_full || !drs_viewport_absent_holds(sg.drs_absent) ||
         !drs_viewport_deps_hold(sg.drs_base.data(), sg.drs_bits.data(), static_cast<std::uint32_t>(sg.drs_base.size())))
         return fall(kSfOld);  // (dynamic resolution's state another, or a part it went by: drawn in order)
     // The run open: its first draw drawn (or spliced) with these names, nothing done in order since, its lookups

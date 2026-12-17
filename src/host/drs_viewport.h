@@ -73,20 +73,32 @@ bool drs_viewport_note_shifted(std::uint64_t noted);  // a note of a draw moved 
 // stands - a draw ahead of the command order reads the table as the command
 // order has it then, which the draws between may still change. Noted into
 // t_drs_deps while it is set (the list pool's draw, render.cpp lists_commit).
+// An image the table holds no entry for is read whole, as every texture of
+// the game's own is: it is noted only as the table's additions so far
+// (`absent`, the earliest), and holds while nothing was added since - not an
+// entry each, which put a material's many textures past kMost (~55k list
+// draws a window at the street's crowd in checkerboard, never spliced).
 struct DrsDeps {
     static constexpr std::uint32_t kMost = 16;
+    static constexpr std::uint64_t kNoAbsent = ~0ull;
     std::uint32_t n = 0;
     bool full = false;  // more than kMost: never spliced
+    std::uint64_t absent = kNoAbsent;
     std::uint64_t base[kMost] = {};
     std::uint64_t bits[kMost] = {};
     void clear() {
         n = 0;
         full = false;
+        absent = kNoAbsent;
     }
 };
 extern thread_local DrsDeps* t_drs_deps;
 bool drs_viewport_deps_hold(const std::uint64_t* base, const std::uint64_t* bits, std::uint32_t n);
-inline bool drs_viewport_deps_hold(const DrsDeps& d) { return !d.full && drs_viewport_deps_hold(d.base, d.bits, d.n); }
+// Whether the table has had no image added since `absent` (DrsDeps::kNoAbsent: none noted).
+bool drs_viewport_absent_holds(std::uint64_t absent);
+inline bool drs_viewport_deps_hold(const DrsDeps& d) {
+    return !d.full && drs_viewport_absent_holds(d.absent) && drs_viewport_deps_hold(d.base, d.bits, d.n);
+}
 // The scene's size (its targets'), and YEBIS's heap [lo, hi).
 void drs_viewport_scene_size(std::uint32_t w, std::uint32_t h);
 void drs_viewport_yebis_heap(std::uint64_t lo, std::uint64_t hi);

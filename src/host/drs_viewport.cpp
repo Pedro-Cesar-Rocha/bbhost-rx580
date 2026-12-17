@@ -49,6 +49,13 @@ struct Part {
 std::uint64_t part_bits(DrsPart p) { return static_cast<std::uint64_t>(to_bits(p.x)) | static_cast<std::uint64_t>(to_bits(p.y)) << 32; }
 DrsPart part_of(std::uint64_t b) { return {from_bits(static_cast<std::uint32_t>(b)), from_bits(static_cast<std::uint32_t>(b >> 32))}; }
 Part g_parts[kParts];
+// Images added to the table so far (DrsDeps::absent).
+std::atomic<std::uint64_t> g_parts_added{0};
+// BBHOST_DRS_ABSENT_NOTE=0: an image the table does not hold noted as an entry of its own, as before.
+const bool g_absent_note = [] {
+    const char* e = std::getenv("BBHOST_DRS_ABSENT_NOTE");
+    return !(e && e[0] == '0');
+}();
 
 void note_dep(std::uint64_t base, std::uint64_t bits) {
     DrsDeps* const d = t_drs_deps;
@@ -192,16 +199,25 @@ void drs_viewport_ui_image(std::uint64_t base) {
 
 DrsPart drs_viewport_part(std::uint64_t base) {
     if (!base) return {};
+    const std::uint64_t added = g_parts_added.load(std::memory_order_acquire);  // (before the walk: an addition during it moves it)
     for (Part& p : g_parts) {
-        if (p.base.load(std::memory_order_relaxed) == base) {
+        if (p.base.load(std::memory_order_acquire) == base) {
             const std::uint64_t b = p.bits.load(std::memory_order_relaxed);
             const DrsPart part = b ? part_of(b) : DrsPart{};
             note_dep(base, part_bits(part));
             return part;
         }
     }
-    note_dep(base, part_bits(DrsPart{}));
+    if (DrsDeps* const d = t_drs_deps; d && g_absent_note) {
+        d->absent = std::min(d->absent, added);
+    } else {
+        note_dep(base, part_bits(DrsPart{}));
+    }
     return {};
+}
+
+bool drs_viewport_absent_holds(std::uint64_t absent) {
+    return absent == DrsDeps::kNoAbsent || g_parts_added.load(std::memory_order_acquire) == absent;
 }
 
 void drs_viewport_wrote(std::uint64_t base, DrsPart part) {
@@ -218,6 +234,7 @@ void drs_viewport_wrote(std::uint64_t base, DrsPart part) {
         std::uint64_t none = 0;
         if (p.base.compare_exchange_strong(none, base, std::memory_order_relaxed)) {
             p.bits.store(bits, std::memory_order_relaxed);
+            g_parts_added.fetch_add(1, std::memory_order_release);
             return;
         }
     }
