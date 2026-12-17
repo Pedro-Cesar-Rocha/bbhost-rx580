@@ -24,6 +24,7 @@
 #include "log.h"
 
 #include <atomic>
+#include <optional>
 #include <limits>
 #include <memory>
 #include <deque>
@@ -1741,6 +1742,12 @@ struct ViewMemoEntry {
 constexpr std::size_t kViewMemoSlots = 4096;  // a world run keeps about a thousand descriptors live
 constexpr int kViewMemoProbes = 8;
 std::vector<ViewMemoEntry> g_view_memo(kViewMemoSlots);
+// The slots a render target's view was remembered in (no surface): what a copy
+// left unmade forgets when two targets swap their images
+// (textures_forget_target_memos_locked), a few dozen of the 4096 - a slot
+// listed once (listed), dropped when the walk finds it holds no such entry.
+std::vector<std::uint16_t> g_view_memo_targets;
+std::vector<std::uint8_t> g_view_memo_listed(kViewMemoSlots);
 Surface* g_last_view_surface = nullptr;
 
 // Stage 2a's census (BBHOST_GXVK_CENSUS=1, gxvk::census()): what stage 2's view handles would take. Every image
@@ -3862,6 +3869,13 @@ VkImageView texture_view(const std::uint32_t* w, bool storage, bool& dims_ok, st
     free_slot->epoch = g_view_epoch;
     free_slot->view = view;
     free_slot->sf = g_last_view_surface;
+    if (!free_slot->sf) {
+        const std::size_t slot = static_cast<std::size_t>(free_slot - g_view_memo.data());
+        if (!g_view_memo_listed[slot]) {
+            g_view_memo_listed[slot] = 1;
+            g_view_memo_targets.push_back(static_cast<std::uint16_t>(slot));
+        }
+    }
     free_slot->dim = dim;
     free_slot->flags = flags;
     free_slot->arrayed = arrayed;
@@ -3909,8 +3923,11 @@ struct alignas(64) IdViewEntry {
 static_assert(sizeof(IdViewEntry) == 64, "an entry is one line");
 constexpr std::size_t kIdViewSlots = 8192;
 IdViewEntry g_id_views[kIdViewSlots];
-// Stage 4b.1a's readers' copy of each entry's key and view (texture_view_find), written with the entry under
-// cache_rw's lock and nowhere else: the command processor writes an entry's own line at every refresh (refreshed,
+// As the words memo's: the id slots a render target's view was made in.
+std::vector<std::uint16_t> g_id_view_targets;
+std::uint8_t g_id_view_listed[kIdViewSlots];
+// Stage 4b.1a's readers' copy of each entry's key and view (texture_view_find), written with the entry and
+// nowhere else (under its slot's sequence, id_view_pub): the command processor writes an entry's own line at every refresh (refreshed,
 // fast, static_epoch, recheck_ms, key_dim), and a reader on that line took it from the command processor's cache
 // each time.
 struct IdViewPub {
@@ -3927,21 +3944,59 @@ struct IdViewPub {
 // Two ways an entry's slot: the command processor's entries are direct-mapped
 // by id, and two views whose ids share a slot took turns in it - each time the
 // other was published, a pool's draw of the first found another view there
-// and was refused ('images'). Written under the readers' lock, exclusive.
+// and was refused ('images').
+//
+// Written by the command processor alone, without the readers' lock: each
+// slot's sequence (g_id_views_seq) is odd while its ways are written, and a
+// reader takes a copy of its way between two equal even reads of it - else it
+// has none (its draw stops: made in order). A pool's draw takes nothing else
+// of the publication, and its splice checks the view against the entry
+// (texture_view_splice_ok). The exclusive lock had the command processor wait
+// for a pool's draw to finish its lookups at each view entry made (~40 a frame
+// at the bonfire in checkerboard: ~37 us a wait, ~2% of its time;
+// BBHOST_VIEW_PUB_LOCK=1: under the lock, as before).
 constexpr std::size_t kIdViewWays = 2;
 IdViewPub g_id_views_pub[kIdViewSlots][kIdViewWays];
+std::atomic<std::uint32_t> g_id_views_seq[kIdViewSlots];
 std::uint64_t g_id_views_pub_made = 0;  // (the command processor's)
-// The way of slot `i` that holds `id`'s publication, or null.
-inline const IdViewPub* id_view_pub(std::uint32_t id) {
-    const IdViewPub* const ways = g_id_views_pub[id & (kIdViewSlots - 1)];
-    for (std::size_t k = 0; k < kIdViewWays; ++k) {
-        if (ways[k].id == id) return &ways[k];
-    }
-    return nullptr;
+bool view_pub_locked() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_VIEW_PUB_LOCK");
+        return e && e[0] == '1';
+    }();
+    return on;
 }
+// A copy of the way of `id`'s slot that holds `id`'s publication; false when
+// none does, or the slot is being written.
+inline bool id_view_pub(std::uint32_t id, IdViewPub& out) {
+    const std::size_t i = id & (kIdViewSlots - 1);
+    const std::uint32_t s0 = g_id_views_seq[i].load(std::memory_order_acquire);
+    if (s0 & 1) return false;
+    const IdViewPub* const ways = g_id_views_pub[i];
+    bool found = false;
+    for (std::size_t k = 0; k < kIdViewWays; ++k) {
+        if (ways[k].id == id) {
+            out = ways[k];
+            found = true;
+            break;
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return found && g_id_views_seq[i].load(std::memory_order_relaxed) == s0;
+}
+// Around the command processor's writes of slot `i`'s ways.
+struct IdViewPubWrite {
+    std::size_t i;
+    explicit IdViewPubWrite(std::size_t slot) : i(slot) {
+        g_id_views_seq[i].store(g_id_views_seq[i].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    ~IdViewPubWrite() { g_id_views_seq[i].store(g_id_views_seq[i].load(std::memory_order_relaxed) + 1, std::memory_order_release); }
+};
 // The command processor publishes entry `e` (its id's slot): into the way that holds its id, else the older.
 void id_view_publish(const IdViewPub& e) {
-    IdViewPub* const ways = g_id_views_pub[e.id & (kIdViewSlots - 1)];
+    const std::size_t i = e.id & (kIdViewSlots - 1);
+    IdViewPub* const ways = g_id_views_pub[i];
     IdViewPub* to = &ways[0];
     for (std::size_t k = 0; k < kIdViewWays; ++k) {
         if (ways[k].id == e.id) {
@@ -3950,6 +4005,7 @@ void id_view_publish(const IdViewPub& e) {
         }
         if (ways[k].made < to->made) to = &ways[k];
     }
+    const IdViewPubWrite w(i);
     *to = e;
     to->made = ++g_id_views_pub_made;
 }
@@ -4038,7 +4094,8 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         // its place (texture_view_splice_ok), and a set that held a view let go
         // is dropped from the cache first.
         return [&]() __attribute__((noinline)) {
-            const IdViewPub* const pub = id_view_pub(id);
+            IdViewPub copy;
+            const IdViewPub* const pub = id_view_pub(id, copy) ? &copy : nullptr;
             const VkImageView found = pub && pub->flags == flags ? pub->view : VK_NULL_HANDLE;
             if (!found || (pub->target && lists_elide_hides(w))) {
                 g_list_image_stops[1].fetch_add(1, std::memory_order_relaxed);
@@ -4122,7 +4179,12 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
     // not streamed in yet has to be tried again (and a region copy is made
     // again at every bind).
     if (view != VK_NULL_HANDLE && !g_last_view_no_memo) {
-        cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entry whole
+        // Stage 4b.1a's readers see the entry whole: its publication's sequence
+        // (id_view_publish), not the readers' lock - but for the bindless slot
+        // taken with it, and BBHOST_VIEW_PUB_LOCK=1.
+        std::optional<cache_rw::Write> cw;
+        if (view_pub_locked() || (g_images_mode && g.bindless)) cw.emplace(cache_rw::kViews);
+        else if (cache_rw::g_readers.load(std::memory_order_relaxed)) cache_rw::g_gen[cache_rw::kViews].fetch_add(1, std::memory_order_relaxed);
         e = IdViewEntry{};
         e.id = id;
         e.flags = flags;
@@ -4133,6 +4195,13 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         e.sf = g_last_view_surface;
         e.dim = dim;
         e.refreshed = static_cast<std::uint32_t>(g.record_serial + 1);
+        if (!e.sf) {
+            const std::size_t slot = id & (kIdViewSlots - 1);
+            if (!g_id_view_listed[slot]) {
+                g_id_view_listed[slot] = 1;
+                g_id_view_targets.push_back(static_cast<std::uint16_t>(slot));
+            }
+        }
         // The lookup has just brought the surface up to date (uploaded it, or refreshed it on its way).
         if (g_images_mode) {
             images_settle(e);
@@ -4214,7 +4283,8 @@ bool texture_view_splice_again(std::uint32_t id, std::uint8_t flags, VkImageView
 // or made; null when it is not made yet (the command processor makes it, and
 // refreshes its surface, in order).
 VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags) {
-    const IdViewPub* const e = id_view_pub(id);
+    IdViewPub copy;
+    const IdViewPub* const e = id_view_pub(id, copy) ? &copy : nullptr;
     if (!e || e->epoch != static_cast<std::uint32_t>(g_view_epoch) || e->flags != flags) return VK_NULL_HANDLE;
     return e->view;
 }
@@ -6753,23 +6823,79 @@ void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b) {
         return;
     }
     const auto at = [a, b](std::uint64_t base) { return base && (base == a || base == b); };
-    for (ViewMemoEntry& e : g_view_memo) {
-        if (e.epoch != g_view_epoch || e.sf) continue;
-        const std::uint64_t base = tsharp_base(e.w);
-        const std::uint64_t vbase = static_cast<std::uint64_t>(e.w[0]) | (static_cast<std::uint64_t>(e.w[1] & 0xff) << 32);
-        if (at(base) || at(vbase)) e.epoch = 0;
-    }
-    cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entries go
-    for (std::size_t i = 0; i < kIdViewSlots; ++i) {
-        IdViewEntry& e = g_id_views[i];
-        if (e.epoch == static_cast<std::uint32_t>(g_view_epoch) && !e.sf && at(e.base)) {
-            e.epoch = 0;
-            if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
-                for (IdViewPub& w : g_id_views_pub[i]) {
-                    if (w.id == e.id) w.epoch = 0;
+    // Only the slots a target's view was made in (g_view_memo_targets,
+    // g_id_view_targets): every other entry has a surface, which this leaves
+    // alone. Walking all 4096 + 8192 entries at each swap was ~3% of the
+    // command processor at the bonfire in checkerboard, with the readers'
+    // lock held through the second (BBHOST_FORGET_SCAN=1: the old walk).
+    static const bool scan = [] {
+        const char* e = std::getenv("BBHOST_FORGET_SCAN");
+        return e && e[0] == '1';
+    }();
+    if (scan) {
+        for (ViewMemoEntry& e : g_view_memo) {
+            if (e.epoch != g_view_epoch || e.sf) continue;
+            const std::uint64_t base = tsharp_base(e.w);
+            const std::uint64_t vbase = static_cast<std::uint64_t>(e.w[0]) | (static_cast<std::uint64_t>(e.w[1] & 0xff) << 32);
+            if (at(base) || at(vbase)) e.epoch = 0;
+        }
+        cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entries go
+        for (std::size_t i = 0; i < kIdViewSlots; ++i) {
+            IdViewEntry& e = g_id_views[i];
+            if (e.epoch == static_cast<std::uint32_t>(g_view_epoch) && !e.sf && at(e.base)) {
+                e.epoch = 0;
+                if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
+                    for (IdViewPub& w : g_id_views_pub[i]) {
+                        if (w.id == e.id) w.epoch = 0;
+                    }
                 }
             }
         }
+        return;
+    }
+    for (std::size_t k = 0; k < g_view_memo_targets.size();) {
+        const std::uint16_t slot = g_view_memo_targets[k];
+        ViewMemoEntry& e = g_view_memo[slot];
+        bool live = e.epoch == g_view_epoch && !e.sf;
+        if (live) {
+            const std::uint64_t base = tsharp_base(e.w);
+            const std::uint64_t vbase = static_cast<std::uint64_t>(e.w[0]) | (static_cast<std::uint64_t>(e.w[1] & 0xff) << 32);
+            if (at(base) || at(vbase)) {
+                e.epoch = 0;
+                live = false;
+            }
+        }
+        if (live) {
+            ++k;
+            continue;
+        }
+        g_view_memo_listed[slot] = 0;
+        g_view_memo_targets[k] = g_view_memo_targets.back();
+        g_view_memo_targets.pop_back();
+    }
+    std::optional<cache_rw::Write> cw;  // BBHOST_VIEW_PUB_LOCK=1: the readers see the entries go under their lock
+    for (std::size_t k = 0; k < g_id_view_targets.size();) {
+        const std::uint16_t slot = g_id_view_targets[k];
+        IdViewEntry& e = g_id_views[slot];
+        bool live = e.epoch == static_cast<std::uint32_t>(g_view_epoch) && !e.sf;
+        if (live && at(e.base)) {
+            if (view_pub_locked() && !cw) cw.emplace(cache_rw::kViews);
+            e.epoch = 0;
+            if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
+                const IdViewPubWrite pw(slot);  // (the publication's sequence: id_view_pub)
+                for (IdViewPub& w : g_id_views_pub[slot]) {
+                    if (w.id == e.id) w.epoch = 0;
+                }
+            }
+            live = false;
+        }
+        if (live) {
+            ++k;
+            continue;
+        }
+        g_id_view_listed[slot] = 0;
+        g_id_view_targets[k] = g_id_view_targets.back();
+        g_id_view_targets.pop_back();
     }
 }
 
