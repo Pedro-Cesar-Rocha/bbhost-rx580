@@ -397,10 +397,59 @@ const std::uint64_t g_test_gpu_delay_ns = [] {
     const char* e = std::getenv("BBHOST_TEST_GPU_DELAY_MS");
     return e && *e ? static_cast<std::uint64_t>(std::strtoul(e, nullptr, 10)) * 1000000ull : 0ull;
 }();
+// BBHOST_SUBMIT_HOLD=<us> (1000; 0: off): while the GPU has two or more game
+// submissions not yet run, bb-submit waits up to that long before it takes a
+// game job, for the jobs behind it to go with it as one merged submission;
+// it goes at once when BBHOST_SUBMIT_MERGE jobs are queued, a job that cannot
+// merge (the presenter's copy, a sparse bind) is, or a thread waits for one to
+// be submitted (SubmitHurry: a flush, a slot's fence, the presenter). The
+// command processor submits after each of the game's jobs (~11 a frame in the
+// world: their labels land when their own work has run), which a GPU that is
+// behind does not need to be fed. On an RX 580 under AMD's Windows driver,
+// GPU-bound at 2560x1440 (checkerboard rendering at the Central Yharnam
+// bonfire, uncapped), each queue submission's boundary left the GPU idle -
+// ~4.7% of its time - and merged they gave 61.55 -> 62.15 and 64.65 -> 65.6 fps,
+// the GPU busy 95% -> 97%. Holding only until the GPU was down to fewer than
+// two (or four) submissions, asked of the timeline while held, gained nothing:
+// the GPU ran short as the hold ended.
+const std::uint64_t g_submit_hold_ns = [] {
+    const char* e = std::getenv("BBHOST_SUBMIT_HOLD");
+    const long us = e && *e ? std::strtol(e, nullptr, 10) : 1000;
+    return static_cast<std::uint64_t>(std::clamp<long>(us, 0, 20000)) * 1000ull;
+}();
+constexpr std::uint64_t kSubmitHoldBacklog = 2;
+std::atomic<int> g_sub_hurry{0};  // threads waiting for a submission to go (SubmitHurry)
 // Written by the submission thread only (relaxed stores), read by the report.
 std::atomic<std::uint64_t> g_sub_jobs_done{0}, g_sub_queue_submits{0}, g_sub_jobs_merged{0}, g_sub_fence_submits{0};
+std::atomic<std::uint64_t> g_sub_holds{0}, g_sub_hold_ns{0}, g_sub_held_jobs{0};
+std::atomic<std::uint64_t> g_sub_hold_end[4] = {};  // why a hold ended: the time, full, a job that cannot merge, a waiter
 
 bool merge_candidate(const SubmitJob& j) { return j.serial != ~0ull && !j.foreign && !j.signal && j.ncmds <= 2; }
+
+// Under g_sub_mu. Whether a hold goes on: nothing that ends it yet.
+bool hold_on_locked() {
+    if (g_sub_hurry.load(std::memory_order_acquire) > 0 || g_sub_jobs.size() >= g_submit_merge) return false;
+    for (const SubmitJob& j : g_sub_jobs) {
+        if (!merge_candidate(j) || (&j != &g_sub_jobs.front() && j.wait)) return false;
+    }
+    return true;
+}
+// Which of g_sub_hold_end ended it.
+int hold_end_locked() {
+    if (g_sub_hurry.load(std::memory_order_acquire) > 0) return 3;
+    if (g_sub_jobs.size() >= g_submit_merge) return 1;
+    return hold_on_locked() ? 0 : 2;
+}
+// Under g_sub_mu, with a job queued: whether to hold - on, a game job first,
+// and the GPU with kSubmitHoldBacklog or more submissions still to run.
+bool hold_now_locked() {
+    if (!g_submit_hold_ns || g_test_gpu_delay_ns || !g.timeline || !g_timeline_on.load(std::memory_order_acquire) || !hold_on_locked())
+        return false;
+    const std::uint64_t sent = g_stream_submitted.load(std::memory_order_acquire);
+    std::uint64_t done = 0;
+    if (sent < kSubmitHoldBacklog || vkGetSemaphoreCounterValue(g.device, g.timeline, &done) != VK_SUCCESS) return false;
+    return sent - std::min(done, sent) >= kSubmitHoldBacklog;
+}
 
 void add_relaxed_counter(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) { c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
 
@@ -464,6 +513,15 @@ void submit_thread() {
                 lk.unlock();
                 std::this_thread::sleep_for(std::chrono::microseconds(g_submit_hold_us));
                 lk.lock();
+            } else if (hold_now_locked()) {
+                // The GPU has enough to run: the jobs behind this one, for a
+                // while, to go with it (BBHOST_SUBMIT_HOLD).
+                const std::uint64_t t0 = host_clock_monotonic_ns();
+                g_sub_cv.wait_for(lk, std::chrono::nanoseconds(g_submit_hold_ns), [] { return !hold_on_locked(); });
+                add_relaxed_counter(g_sub_holds);
+                add_relaxed_counter(g_sub_hold_ns, host_clock_monotonic_ns() - t0);
+                add_relaxed_counter(g_sub_held_jobs, g_sub_jobs.size());
+                add_relaxed_counter(g_sub_hold_end[hold_end_locked()]);
             }
             jobs[n++] = g_sub_jobs.front();
             g_sub_jobs.pop_front();
@@ -1376,6 +1434,7 @@ void log_validation_census() {
 void queue_drain() {
     stream_drain_published();
     if (!g_sub_running) return;
+    const SubmitHurry hurry;  // bb-submit sends what it holds back
     std::unique_lock<std::mutex> lk(g_sub_mu);
     g_sub_idle.wait(lk, [] { return g_sub_jobs.empty() && !g_sub_busy; });
 }
@@ -1413,13 +1472,27 @@ std::string submit_thread_report() { return submit_thread_report_impl(); }
 std::string submit_merge_report() {
     if (!g_sub_running) return {};
     const std::uint64_t jobs = g_sub_jobs_done.load(std::memory_order_relaxed), subs = g_sub_queue_submits.load(std::memory_order_relaxed);
-    char buf[200];
+    char buf[480];
+    const auto u = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+    const std::uint64_t holds = g_sub_holds.load(std::memory_order_relaxed);
     std::snprintf(buf, sizeof(buf), "submissions: %llu jobs in %llu queue submissions, %llu merged into an earlier one (BBHOST_SUBMIT_MERGE=%u), "
-                  "%llu fence-only", static_cast<unsigned long long>(jobs), static_cast<unsigned long long>(subs),
-                  static_cast<unsigned long long>(g_sub_jobs_merged.load(std::memory_order_relaxed)), g_submit_merge,
-                  static_cast<unsigned long long>(g_sub_fence_submits.load(std::memory_order_relaxed)));
+                  "%llu fence-only; held with the GPU behind (BBHOST_SUBMIT_HOLD=%llu us): %llu times, %.3f ms and %.1f jobs behind a hold, "
+                  "ended by the time %llu, full %llu, a job that cannot merge %llu, a waiter %llu",
+                  static_cast<unsigned long long>(jobs), static_cast<unsigned long long>(subs), u(g_sub_jobs_merged), g_submit_merge,
+                  u(g_sub_fence_submits), static_cast<unsigned long long>(g_submit_hold_ns / 1000), static_cast<unsigned long long>(holds),
+                  holds ? static_cast<double>(g_sub_hold_ns.load(std::memory_order_relaxed)) / 1e6 / static_cast<double>(holds) : 0.0,
+                  holds ? static_cast<double>(g_sub_held_jobs.load(std::memory_order_relaxed)) / static_cast<double>(holds) : 0.0,
+                  u(g_sub_hold_end[0]), u(g_sub_hold_end[1]), u(g_sub_hold_end[2]), u(g_sub_hold_end[3]));
     return buf;
 }
+SubmitHurry::SubmitHurry() {
+    // A hold in progress ends now (bb-submit waits on g_sub_cv, under g_sub_mu).
+    if (g_sub_hurry.fetch_add(1, std::memory_order_acq_rel) == 0 && g_sub_running && g_submit_hold_ns) {
+        { std::lock_guard<std::mutex> lk(g_sub_mu); }
+        g_sub_cv.notify_all();
+    }
+}
+SubmitHurry::~SubmitHurry() { g_sub_hurry.fetch_sub(1, std::memory_order_acq_rel); }
 
 namespace {
 // How far an import of chunk `index` may run: to its span's end, or on past
@@ -10097,6 +10170,7 @@ std::uint64_t host_gpu_submit_presenter(void* cmd, void* wait, std::uint32_t wai
 
 void host_gpu_wait_submitted(std::uint64_t ticket) {
     if (!ticket) return;
+    const SubmitHurry hurry;  // bb-submit sends what it holds back
     slow_calls::Scope timed(kPresenterTicketSite);  // ends after the lock is let go
     std::unique_lock<std::mutex> lk(g_sub_mu);
     if (ticket & kForeignTicket) {
@@ -10114,6 +10188,7 @@ void host_gpu_wait_work_submitted(std::uint64_t need) {
     // Its serial is need - 1: in the driver once stream_submitted_serial() is
     // past it. Bounded, and over at a lost device, whose recording is dropped
     // and never submitted: the presenter must not sit here for good.
+    const SubmitHurry hurry;  // bb-submit sends what it holds back
     slow_calls::Scope timed(kFrameSubmittedSite, 0, true);
     const std::uint64_t t0 = timed.start_ns();
     for (std::uint64_t spins = 0; stream_submitted_serial() < need; ++spins) {

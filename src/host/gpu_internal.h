@@ -3023,6 +3023,12 @@ std::string stream_last_op();  // for the device-loss and hang reports
 void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal,
                        VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id);
 std::uint64_t stream_submitted_serial();  // the game submissions gone to the queue: the last one's serial + 1
+// A thread waits for a submission to go to the queue: bb-submit holds none
+// back for merging meanwhile (submit_hold). Scoped: +1 on entry, -1 on exit.
+struct SubmitHurry {
+    SubmitHurry();
+    ~SubmitHurry();
+};
 // What a submission costs on its way (recorder.cpp reports it): the command
 // buffers' begin and end, wherever they run; slot retirement and its fence
 // wait.

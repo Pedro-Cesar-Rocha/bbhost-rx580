@@ -1610,6 +1610,7 @@ void stream_wait_submitted(std::uint64_t serial) {
     // validation layer reports and AMD's driver answered once with a
     // 10-second timeout in the self-test.
     ++g_counts.submitted_waits;
+    const SubmitHurry hurry;  // bb-submit sends what it holds back
     slow_calls::Scope timed(kSubmittedSite, 0, true);  // a slow call's, its clock reads the count's too
     for (std::uint64_t spins = 0; stream_submitted_serial() <= serial; ++spins) {
         if ((spins & 1023) == 0 && g_mode == kModeThread && g_sleeping.load(std::memory_order_seq_cst)) published_wake();
