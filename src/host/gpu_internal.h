@@ -1549,6 +1549,7 @@ struct ListNotes {
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
         full = false;
+        cap_vp = false;
     }
     void note_gx(std::uint32_t s, std::uint64_t lap) {
         for (std::uint32_t k = 0; k < ngx; ++k) {
