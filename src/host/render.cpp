@@ -671,6 +671,7 @@ std::atomic<std::uint64_t> g_copy_refused[kCopyRefusedCount] = {};
 // Copies one destination long out of a larger target, the overlap copied
 // into the destination's image (copy_overlap_locked).
 std::atomic<std::uint64_t> g_rt_copies_overlap{0};
+std::atomic<std::uint64_t> g_rt_copies_part{0};  // copied in their picture's part (BBHOST_COPY_PART)
 
 // Targets re-created in another format of the same size and texel size, their
 // pixels carried over (rt_image), and re-created with their pixels lost; of
@@ -15545,9 +15546,10 @@ std::string render_target_copy_report() {
     static std::uint64_t last_total = 0;  // the 5-second report is the only caller
     char buf[384];
     std::snprintf(buf, sizeof(buf),
-                  "target copies: %llu into images (%llu the overlap of a larger source); refused, copied as memory, %llu (+%llu in "
+                  "target copies: %llu into images (%llu the overlap of a larger source, %llu in their picture's part); refused, copied as memory, %llu (+%llu in "
                   "these flips)%s",
                   static_cast<unsigned long long>(g_rt_copies.load()), static_cast<unsigned long long>(g_rt_copies_overlap.load()),
+                  static_cast<unsigned long long>(g_rt_copies_part.load()),
                   static_cast<unsigned long long>(total), static_cast<unsigned long long>(total - last_total), reasons.c_str());
     last_total = total;
     return buf;
@@ -15654,6 +15656,23 @@ bool record_target_copy_locked(RtImage& src, RtImage& dst, std::uint32_t width, 
         copy_elide_touch_locked(sb, copy_elide::kReadOther);
         copy_elide_touch_locked(db, whole ? copy_elide::kOverwrite : copy_elide::kWrite);
         // (a swap may have given either its other image; the references stay valid)
+    }
+    // Dynamic resolution, checkerboard rendering (host/drs_viewport.h): a scene image whose picture is in part is
+    // copied in that part, a column and a row past it to spare - the copy holds the picture where the source did
+    // (render_copy_target_locked), so its readers sample it inside that part (drs_viewport_fill_params), and the rest
+    // held an older frame's texels either way. BBHOST_COPY_PART=0: the whole of it, as before.
+    static const bool copy_part = [] {
+        const char* e = std::getenv("BBHOST_COPY_PART");
+        return !(e && e[0] == '0');
+    }();
+    if (copy_part && drs_viewport_on() && src.width == dst.width && src.height == dst.height && src.layers == 1 && dst.layers == 1 &&
+        drs_viewport_scene_image(src.base, src.width, src.height)) {
+        const DrsPart part = drs_viewport_part(src.base);
+        if (!part.whole() && part.x > 0.0f && part.y > 0.0f) {
+            width = std::min(width, static_cast<std::uint32_t>(std::ceil(part.x * static_cast<float>(src.width))) + 1);
+            height = std::min(height, static_cast<std::uint32_t>(std::ceil(part.y * static_cast<float>(src.height))) + 1);
+            g_rt_copies_part.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     return record_target_copy_raw_locked(src, dst, width, height);
 }
