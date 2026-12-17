@@ -1331,6 +1331,18 @@ bool recorder_list_packet_free(std::uint64_t index) {
     return !spliced || g_list_replayed[k].load(std::memory_order_acquire) == spliced;
 }
 
+bool recorder_list_packet_viewport(std::uint64_t index, VkViewport* out) {
+    const DrawPacket& p = g_list_packets[index % kListPackets];
+    if (!p.viewport) return false;
+    if (out) *out = p.vp;
+    return true;
+}
+
+void recorder_list_packet_shift(std::uint64_t index, float dx) {
+    DrawPacket& p = g_list_packets[index % kListPackets];
+    if (p.viewport) p.vp.x += dx;
+}
+
 void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams) {
     const std::uint64_t k = index % kListPackets;
     DrawPacket& p = g_list_packets[k];

@@ -20896,7 +20896,7 @@ namespace gpu {
 // leaves the barrier after it to the caller (a flush makes one for all).
 void view_clear_apply_barrier_locked(RtImage& r, bool barrier, int why) {
     if (!r.view_clear) return;
-    if (std::getenv("BBHOST_LAYER_TRACE") && r.layers > 1 && !r.depth) {
+    if (r.layers > 1 && !r.depth && std::getenv("BBHOST_LAYER_TRACE")) {
         static std::atomic<int> logs{0};
         if (logs.fetch_add(1) < 40)
             host_log("layer-trace: owed clear of 0x%llx applied (why %d), slices %u+%u, flip %llu", static_cast<unsigned long long>(r.base), why,
@@ -28601,18 +28601,28 @@ static bool draw_impl(const GpuDraw& d) {
     }
     // Checkerboard rendering (host/drs_viewport.h): the camera's draws into the
     // scene's half-width part moved onto this frame's columns of the picture.
+    bool cb_shifted = false;
     if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && drs_scale.x < drs_scale.y &&
         drs_viewport_checkerboard()) {
         vp.x += upscale_checkerboard_shift();
         drs_viewport_note_shift();
+        cb_shifted = true;
     }
     // A list-mode draw (committed ahead of the command processor): the state
     // its part and its columns came from, for its splice (~0: it moved during
-    // the draw - drawn in order).
-    if (RunDraw* const lr = t_run_draw; lr && lr->list) lr->list->drs_key = drs_viewport_key() == drs_key ? drs_key : ~0ull;
+    // the draw - drawn in order) - its columns' phase only if it was moved
+    // onto them (drs_viewport_note_key).
+    if (RunDraw* const lr = t_run_draw; lr && lr->list)
+        lr->list->drs_key = drs_viewport_key() == drs_key ? drs_viewport_note_key(cb_shifted) : ~0ull;
     // The G-buffer's viewport, the jitter in it: the characters' capture
     // draws their motion through it (upscale_pass.cpp).
-    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) upscale_capture_viewport_locked(vp);
+    // A list draw's (committed ahead of the command order) at its splice, as the command order reaches it.
+    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) {
+        if (RunDraw* const lr = t_run_draw; lr && lr->list)
+            lr->list->cap_vp = true;
+        else
+            upscale_capture_viewport_locked(vp);
+    }
     // BBHOST_CUBE_TRACE=1 (a test): the draws into a cube's faces (a 6-layer
     // colour target) - their clip control, path, depth clamp and z mapping.
     static const bool cube_trace = [] {
@@ -29959,6 +29969,7 @@ std::atomic<std::uint64_t> g_sp_compared{0}, g_sp_differed{0}, g_sp_field_diff[k
 std::atomic<std::uint64_t> g_sp_masks_moved{0};
 std::atomic<int> g_sp_diff_logs{0};
 thread_local std::uint64_t t_splice_would = 0;  // splice-compare: the token whose commit passed every check
+thread_local float t_splice_would_dx = 0.0f;     // and its viewport's move at the splice
 // segments-compare (stage 4b.2): the would-be segment's members, compared as they are drawn in order
 // (host_gpu_splice_compare).
 constexpr std::uint32_t kSegWouldMost = 256;
@@ -30365,8 +30376,9 @@ void lists_commit(std::uint64_t id) {
 
 namespace {
 
-void splice_compare_locked(const ListCommit& c) {
-    const RunDigest& a = c.digest;
+void splice_compare_locked(const ListCommit& c, float vp_dx = 0.0f) {
+    RunDigest a = c.digest;
+    a.vp.x += vp_dx;  // (moved onto this frame's columns as its splice would, drs_viewport_note_holds)
     const RunDigest& b = t_run_digest;
     bool diff[kCmpFields] = {};
     diff[kCmpDone] = a.done != b.done;
@@ -30421,6 +30433,7 @@ bool segment_release_member(std::uint64_t id);  // (stage 4b.2, below)
 // in order with the commit.
 void host_gpu_splice_unfed(std::uint32_t n) { g_sp_why[kSwRested].fetch_add(n, std::memory_order_relaxed); }
 
+std::atomic<std::uint64_t> g_phase_patched{0};  // list draws spliced moved onto the other phase's columns (drs_viewport_note_holds)
 bool host_gpu_splice(std::uint64_t id) {
     ListCommit* const all = g_list_commits;
     if (!all) {
@@ -30458,7 +30471,9 @@ bool host_gpu_splice(std::uint64_t id) {
     timer.next(kPhaseDraw);
     if (!g.ok || !g.recording || !t_draw_windows.empty() || !t_given_windows.empty() || !list_config_ok_locked()) return fall(kSwOther);
     if (c.flip + kListMaxAge < hle_video_flip_count()) return fall(kSwOld);
-    if (c.notes.drs_key != drs_viewport_key() || !drs_viewport_deps_hold(c.notes.drs)) return fall(kSwDrs);
+    float vp_dx = 0.0f;  // moved onto this frame's columns (checkerboard rendering): its viewport moved across
+    if (!drs_viewport_note_holds(c.notes.drs_key, &vp_dx) || !drs_viewport_deps_hold(c.notes.drs)) return fall(kSwDrs);
+    if (vp_dx != 0.0f && !recorder_list_packet_viewport(c.notes.packet_index, nullptr)) return fall(kSwDrs);
     // The run open on this thread: its first draw drawn in order with these
     // names, nothing done in order since, no target made, no fill or clear.
     const RunTargets& m = t_run_targets;
@@ -30510,7 +30525,7 @@ bool host_gpu_splice(std::uint64_t id) {
     // the recording's uploads, ahead of its draws; a pass a refresh ended is
     // begun again by the draw in order).
     for (std::uint32_t k = 0; k < n.nviews; ++k) {
-        if (!texture_view_splice_ok(n.view_id[k], n.view_flags[k], n.view[k]) &&
+        if (!texture_view_splice_ok(n.view_id[k], n.view_flags[k], n.view[k], n.view_words[k]) &&
             !texture_view_splice_again(n.view_id[k], n.view_flags[k], n.view[k], n.view_words[k]))
             return fall(kSwView);
     }
@@ -30531,6 +30546,7 @@ bool host_gpu_splice(std::uint64_t id) {
     if (g.queued + 2 >= kMaxQueued * kStageSlots) return fall(kSwOther);  // (a mid-frame submit: in order)
     if (gxvk_lists::splice_compare()) {  // drawn in order, and compared with this commit after (host_gpu_splice_compare)
         t_splice_would = id;
+        t_splice_would_dx = vp_dx;
         return fall(kSwCompare);
     }
     // Spliced: its params into this recording's slots, its packet into the stream. Taken from a segment's builder
@@ -30551,6 +30567,14 @@ bool host_gpu_splice(std::uint64_t id) {
         VkDescriptorBufferInfo out{};
         alloc_params_slot_locked(n.params.p[k], out);
         offsets[k] = static_cast<std::uint32_t>(out.offset);
+    }
+    if (vp_dx != 0.0f) {
+        recorder_list_packet_shift(n.packet_index, vp_dx);
+        g_phase_patched.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (n.cap_vp) {
+        VkViewport v;
+        if (recorder_list_packet_viewport(n.packet_index, &v)) upscale_capture_viewport_locked(v);
     }
     recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
     for (std::uint32_t k = 0; k < n.nsegs; ++k) {
@@ -30762,8 +30786,10 @@ void host_gpu_splice_compare(std::uint64_t id) {
     t_compare_commit = nullptr;
     ListCommit* const all = g_list_commits;
     if (!all) return;
+    float dx = 0.0f;
     if (t_splice_would == id) {
         t_splice_would = 0;
+        dx = t_splice_would_dx;
     } else if (t_seg_would_at < t_seg_would_n && t_seg_would[t_seg_would_at] == id) {
         ++t_seg_would_at;  // segments-compare: a member of the segment that would have been spliced
         g_sg_compared.fetch_add(1, std::memory_order_relaxed);
@@ -30773,7 +30799,7 @@ void host_gpu_splice_compare(std::uint64_t id) {
     const ListCommit& c = all[id & (kListCommits - 1)];
     const std::uint64_t w = c.word.load(std::memory_order_acquire);
     if (lc_id(w) != id || (lc_state(w) != kLcCommitted && lc_state(w) != kLcSegment)) return;
-    splice_compare_locked(c);
+    splice_compare_locked(c, dx);
 }
 
 // The lines: every 1,000 flips with tooling from the pool's first thread (gxvk_lists::pool_report), and at the exit.
@@ -30832,6 +30858,8 @@ std::string host_gpu_splice_report(bool window) {
                   static_cast<unsigned long long>(g_pub_writes.load()), static_cast<unsigned long long>(g_list_arena.takes.load()),
                   static_cast<unsigned long long>(g_list_arena.full.load()), static_cast<unsigned long long>(g_list_arena.shared.load()),
                   static_cast<unsigned long long>(g_list_arena.changed.load()));
+    out += buf;
+    std::snprintf(buf, sizeof(buf), "; moved onto the other columns at the splice %llu", static_cast<unsigned long long>(g_phase_patched.load()));
     out += buf;
     std::snprintf(buf, sizeof(buf), "; image stops: by words %llu, a view by id not made %llu, a sampler %llu; ",
                   static_cast<unsigned long long>(g_list_image_stops[0].load()),
@@ -31290,7 +31318,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         const ListNotes& ln = c.notes;
         sg.ids[k] = r.id[m0 + k];
         sg.flip = std::min(sg.flip, c.flip);
-        if (ln.drs_key != sg.drs_key) sg.drs_key = ~0ull;
+        sg.drs_key = drs_viewport_note_merge(sg.drs_key, ln.drs_key);
         sg.drs_full |= ln.drs.full;
         for (std::uint32_t i = 0; i < ln.drs.n; ++i) {
             bool noted = false;
@@ -31572,7 +31600,8 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (g_seg_splice_off) return fall(kSfOff);
     if (!g.ok || !g.recording || !t_draw_windows.empty() || !t_given_windows.empty() || !list_config_ok_locked()) return fall(kSfOther);
     if (sg.flip + kListMaxAge < hle_video_flip_count()) return fall(kSfOld);
-    if (sg.drs_key != drs_viewport_key() || sg.drs_full ||
+    float vp_dx = 0.0f;  // (as host_gpu_splice: its members moved onto this frame's columns moved across)
+    if (!drs_viewport_note_holds(sg.drs_key, g_seg_inline ? &vp_dx : nullptr) || sg.drs_full ||
         !drs_viewport_deps_hold(sg.drs_base.data(), sg.drs_bits.data(), static_cast<std::uint32_t>(sg.drs_base.size())))
         return fall(kSfOld);  // (dynamic resolution's state another, or a part it went by: drawn in order)
     // The run open: its first draw drawn (or spliced) with these names, nothing done in order since, its lookups
@@ -31611,7 +31640,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     for (const Segment::View& v : sg.views) {
         // (An entry gone stale - the view epoch moves with every view or image let go anywhere - resolved again here
         // as the draw in order would.)
-        if (!texture_view_splice_ok(v.id, v.flags, v.view) && !texture_view_splice_again(v.id, v.flags, v.view, v.words)) return fall(kSfView);
+        if (!texture_view_splice_ok(v.id, v.flags, v.view, v.words) && !texture_view_splice_again(v.id, v.flags, v.view, v.words)) return fall(kSfView);
     }
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);  // (a refresh may have ended it)
     for (const Segment::Set& c : sg.sets) {
@@ -31648,6 +31677,17 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             pass_restart_locked(0);
         static thread_local std::uint64_t index[kSegMost];
         for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
+        for (std::uint32_t k = 0; k < sg.count; ++k) {
+            const ListNotes& ln = all[index[k]].notes;
+            if (vp_dx != 0.0f && drs_viewport_note_shifted(ln.drs_key)) {
+                recorder_list_packet_shift(index[k], vp_dx);
+                g_phase_patched.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (ln.cap_vp) {
+                VkViewport v;
+                if (recorder_list_packet_viewport(index[k], &v)) upscale_capture_viewport_locked(v);
+            }
+        }
         recorder_splice_list_run(index, sg.ids, sg.dyn, sg.count);
     } else {
         // Its pass holds secondary command buffers - begun so with maintenance7; without, ended and begun again so.

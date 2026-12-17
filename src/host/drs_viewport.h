@@ -57,6 +57,17 @@ void drs_viewport_cb_next_phase();
 // picture read at the new one: a frame or two of a shrunken, edged picture
 // on screen (the flicker of a change).
 std::uint64_t drs_viewport_key();
+// What such a draw notes and is held to: this state without checkerboard
+// rendering's phase (which turns every frame) - with it only for a draw moved
+// onto this frame's columns (`shifted`: the camera's draws into the scene),
+// the only draws it changes. Two draws' notes as one (a segment's), ~0 where
+// they cannot hold together.
+std::uint64_t drs_viewport_note_key(bool shifted);
+// `dx` (a list draw's splice that can move its viewport): a draw moved onto
+// the columns of the other phase holds too, moved across by *dx.
+bool drs_viewport_note_holds(std::uint64_t noted, float* dx = nullptr);
+std::uint64_t drs_viewport_note_merge(std::uint64_t a, std::uint64_t b);
+bool drs_viewport_note_shifted(std::uint64_t noted);  // a note of a draw moved onto the columns
 // And the parts' table entries such a draw went by (each image it samples, as
 // it was; each target, as the draw leaves it): spliced only while every one
 // stands - a draw ahead of the command order reads the table as the command

@@ -1530,6 +1530,7 @@ struct ListNotes {
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
     bool formats_ok = false;
     bool full = false;  // more to note than fits: not committed
+    bool cap_vp = false;  // a camera draw into the scene's depth: its viewport the characters' capture's (spliced in order)
     // Dynamic resolution's state it was drawn with (drs_viewport_key; ~0: it
     // changed during the draw): spliced only while that is the state.
     std::uint64_t drs_key = 0;
@@ -2046,6 +2047,7 @@ bool upscale_motion_on();
 // Checkerboard rendering (host/drs_viewport.h): this frame's move of the
 // camera's draws across, in scene pixels.
 float upscale_checkerboard_shift();
+float upscale_checkerboard_shift_of(int phase);  // the same at a phase of the columns
 // Whether the game's velocity pass is given last frame's matrices (render.cpp
 // velo_previous_locked: rebuilt motion vectors), so a mesh's texel holds its
 // whole motion rather than its bones' alone: the matrices kept, and given
@@ -2455,7 +2457,8 @@ VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags);
 // nothing - the entry unchanged, its surface skipped or refreshed in this
 // recording already, no made-ahead upload owed - as texture_view_by_id would
 // answer it in order.
-bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view);
+// `w`: its T# words (null: none), which name the target a pending copy may hide.
+bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view, const std::uint32_t* w = nullptr);
 // Stage 4b.2: a view whose entry texture_view_splice_ok found stale resolved again
 // at the splice's place as the draw in order would (texture_view_by_id with its
 // T# words `w`): true when that gives the commit's view.
@@ -3267,6 +3270,10 @@ void* recorder_list_packet(std::uint64_t index);
 bool recorder_list_packet_free(std::uint64_t index);
 std::string recorder_list_report();  // chained list packets replayed, and the binds they left out
 void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams);
+// A list packet's viewport (false: it sets none), and moved across by dx before
+// its splice (checkerboard rendering's columns, another phase than its commit's).
+bool recorder_list_packet_viewport(std::uint64_t index, VkViewport* out);
+void recorder_list_packet_shift(std::uint64_t index, float dx);
 // Stage 4b.2 (render.cpp lists_segment, host_gpu_splice_segment): whether a
 // list packet is a plain draw a segment's secondary takes as it is; its
 // dynamic offsets' count and values (its params blocks' indices); a

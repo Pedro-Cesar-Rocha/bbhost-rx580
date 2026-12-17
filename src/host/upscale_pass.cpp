@@ -1963,6 +1963,10 @@ float upscale_checkerboard_shift() {
     }();
     return sign * (drs_viewport_cb_phase() ? -0.25f : 0.25f);
 }
+float upscale_checkerboard_shift_of(int phase) {
+    const float now = upscale_checkerboard_shift();
+    return phase == drs_viewport_cb_phase() ? now : -now;
+}
 
 bool upscale_motion_on() { return upscaler_method() || drs_viewport_checkerboard() || framegen_active() || render_hooks_want_motion(); }
 

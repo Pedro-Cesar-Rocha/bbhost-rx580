@@ -101,6 +101,48 @@ std::uint64_t drs_viewport_key() {
            (cb && g_cb_phase.load(std::memory_order_relaxed) ? 1ull << 33 : 0);
 }
 
+constexpr std::uint64_t kNotePhase = 1ull << 33, kNoteShifted = 1ull << 34;
+
+// BBHOST_DRS_PHASE_NOTE=0: every draw held to the phase too, as before.
+const bool g_phase_note = [] {
+    const char* e = std::getenv("BBHOST_DRS_PHASE_NOTE");
+    return !(e && e[0] == '0');
+}();
+
+std::uint64_t drs_viewport_note_key(bool shifted) {
+    const std::uint64_t k = drs_viewport_key();
+    return shifted || !g_phase_note ? k | kNoteShifted : k & ~kNotePhase;
+}
+
+// BBHOST_DRS_PHASE_PATCH=0: a draw moved onto the other phase's columns drawn in order.
+const bool g_phase_patch = [] {
+    const char* e = std::getenv("BBHOST_DRS_PHASE_PATCH");
+    return !(e && e[0] == '0');
+}();
+
+bool drs_viewport_note_holds(std::uint64_t noted, float* dx) {
+    if (noted == ~0ull) return false;
+    const bool shifted = (noted & kNoteShifted) != 0;
+    const std::uint64_t now = drs_viewport_note_key(shifted);
+    if (noted == now) return true;
+    if (!dx || !shifted || !g_phase_note || !g_phase_patch || !drs_viewport_checkerboard() || (noted & ~kNotePhase) != (now & ~kNotePhase))
+        return false;
+    // The other phase: its move undone, this one's made.
+    const int then = (noted & kNotePhase) ? 1 : 0;
+    *dx = gpu::upscale_checkerboard_shift_of(1 - then) - gpu::upscale_checkerboard_shift_of(then);
+    return true;
+}
+
+bool drs_viewport_note_shifted(std::uint64_t noted) { return noted != ~0ull && (noted & kNoteShifted) != 0; }
+
+std::uint64_t drs_viewport_note_merge(std::uint64_t a, std::uint64_t b) {
+    if (a == b) return a;
+    if (a == ~0ull || b == ~0ull) return ~0ull;
+    const std::uint64_t ka = a & ~(kNotePhase | kNoteShifted), kb = b & ~(kNotePhase | kNoteShifted);
+    if (ka != kb || ((a & kNoteShifted) && (b & kNoteShifted))) return ~0ull;  // (both moved, by other phases)
+    return (a & kNoteShifted) ? a : b;
+}
+
 thread_local DrsDeps* t_drs_deps = nullptr;
 
 bool drs_viewport_deps_hold(const std::uint64_t* base, const std::uint64_t* bits, std::uint32_t n) {

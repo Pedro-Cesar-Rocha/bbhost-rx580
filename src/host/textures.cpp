@@ -4012,6 +4012,18 @@ void images_refresh(IdViewEntry& e, bool skip) {
     images_settle(e);
 }
 
+// BBHOST_LISTS_ELIDE_FINE=0: with any copy pending (BBHOST_COPY_ELIDE), no list draw samples a target - as before.
+// Otherwise only a target that copy hides (its source bound in its place, in order) stops it: the rest bind as in order.
+const bool g_lists_elide_fine = [] {
+    const char* e = std::getenv("BBHOST_LISTS_ELIDE_FINE");
+    return !(e && e[0] == '0');
+}();
+bool lists_elide_hides(const std::uint32_t* w) {
+    if (!copy_elide_live()) return false;
+    if (!g_lists_elide_fine || !w || !(w[0] | w[1])) return true;
+    return copy_elide_hides_tsharp(w);
+}
+
 VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool storage, bool& dims_ok, std::uint32_t& dim, bool& arrayed,
                                bool shader_arrayed, bool r128, std::uint32_t* slot, std::uint64_t* base) {
     const std::uint8_t flags = static_cast<std::uint8_t>((storage ? 1 : 0) | (shader_arrayed ? 2 : 0) | (r128 ? 4 : 0));
@@ -4028,7 +4040,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         return [&]() __attribute__((noinline)) {
             const IdViewPub* const pub = id_view_pub(id);
             const VkImageView found = pub && pub->flags == flags ? pub->view : VK_NULL_HANDLE;
-            if (!found || copy_elide_live()) {
+            if (!found || (pub->target && lists_elide_hides(w))) {
                 g_list_image_stops[1].fetch_add(1, std::memory_order_relaxed);
                 // (BBHOST_GXVK_LISTS_TIMES: why - none published in its slot, other views' there, its own with other
                 // flags, or the copies being elided.)
@@ -4151,7 +4163,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
 
 std::atomic<std::uint64_t> g_splice_view_why[kSpliceViewWhys] = {};
 std::atomic<std::uint64_t> g_splice_view_again[2] = {};
-bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view) {
+bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view, const std::uint32_t* w) {
     IdViewEntry& e = g_id_views[id & (kIdViewSlots - 1)];
     const auto no = [](int why) {
         g_splice_view_why[why].fetch_add(1, std::memory_order_relaxed);
@@ -4160,7 +4172,7 @@ bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView vi
     if (e.id != id || e.flags != flags) return no(kSpliceViewGone);
     if (e.epoch != static_cast<std::uint32_t>(g_view_epoch)) return no(kSpliceViewEpoch);
     if (e.view != view) return no(kSpliceViewOther);
-    const bool elided = !e.sf && copy_elide_live();  // (its image's source bound until a copy is made: in order)
+    const bool elided = !e.sf && lists_elide_hides(w);  // (its image's source bound until a copy is made: in order)
     if (elided) return no(kSpliceViewElided);
     if (e.sf && e.sf->pending) return no(kSpliceViewPending);  // a made-ahead upload to record first
     const bool skip = e.fast && e.static_epoch == g_static_epoch &&
