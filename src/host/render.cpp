@@ -1712,6 +1712,9 @@ std::vector<std::uint64_t> g_view_clear_list;  // bases with a pending view clea
 std::uint64_t g_view_clear_list_gen = 1;       // bumped when entries leave g_view_clear_list (appends keep it), under g.mu
 bool g_in_view_flush = false;
 std::uint64_t g_vc_set = 0, g_vc_load = 0, g_vc_transfer = 0, g_vc_merged = 0, g_vc_dropped = 0, g_vc_flushes = 0, g_vc_sampled = 0;  // under g.mu
+// Under g.mu: image fills owed as their target's clear (render_image_fill_locked),
+// and owed clears dropped because the next write writes the whole image.
+std::uint64_t g_vc_image_fills = 0, g_vc_overwritten = 0;
 std::uint64_t g_vc_merged_planes = 0;  // depth clears joined with an owed one of other planes, under g.mu
 std::uint64_t g_vc_why[kVcwCount] = {}, g_vc_why_bytes[kVcwCount] = {};  // owed clears made by transfer, by what made them; under g.mu
 const char* const kVcwName[kVcwCount] = {"a draw's attachment its pass does not cover whole", "sampled by a draw", "a tessellated draw",
@@ -21126,6 +21129,45 @@ void ccheck_note(const RtImage* r, bool cleared, std::uint32_t first, std::uint3
 }
 }  // namespace gpu
 
+namespace gpu {
+bool render_image_fill_locked(std::uint64_t base, std::uint32_t width, std::uint32_t height, const float rgba[4]) {
+    RtImage* r = find_render_target(base);
+    if (!r || r->base != base || r->depth || !r->image || r->format != VK_FORMAT_R16G16B16A16_SFLOAT || r->width != width ||
+        r->height != height || r->layers != 1)
+        return false;
+    static const bool lazy = [] {
+        const char* e = std::getenv("BBHOST_GX_CLEAR_LAZY");
+        return !(e && e[0] == '0');
+    }();
+    if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kOverwrite);
+    ++g_vc_image_fills;
+    if (!lazy) {
+        clear_image_locked(*r, rgba, 0, 1);
+    } else {
+        // An older owed clear of it is covered: this one clears it whole.
+        if (r->view_clear) {
+            ++g_vc_merged;
+        } else {
+            g_view_clear_list.push_back(r->base);
+        }
+        r->view_clear = true;
+        r->view_clear_load = false;
+        r->view_clear_aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        r->view_clear_first = 0;
+        r->view_clear_count = 1;
+        std::memcpy(r->view_clear_value.color.float32, rgba, sizeof(float) * 4);
+        ++g_vc_set;
+    }
+    note_fill_last(*r, r->base, rt_size_bytes(*r), rgba);
+    {
+        const copy_census::As census_part(copy_census::kTouchClear);
+        rt_written(*r);
+    }
+    g_cv_by_image[r->base].last_write = r->last_write;
+    return true;
+}
+}  // namespace gpu
+
 bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why) {
     if (c.depth) {
         if (!c.z_read_base) return *why = "no depth surface", false;
@@ -21361,11 +21403,12 @@ std::string host_gpu_clear_view_report() {
     if (g_vc_set) {
         host_log("render: lazy clears: %llu owed, taken as a pass's load op %llu, made by transfer %llu (%llu of them for a draw that "
                  "samples the image; %llu batches), covered by a later clear %llu, joined with a later clear of other planes %llu, "
-                 "dropped with their image %llu",
+                 "dropped with their image %llu, dropped as the next write overwrote the image whole %llu; image fills owed as clears %llu",
                  static_cast<unsigned long long>(g_vc_set), static_cast<unsigned long long>(g_vc_load),
                  static_cast<unsigned long long>(g_vc_transfer), static_cast<unsigned long long>(g_vc_sampled),
                  static_cast<unsigned long long>(g_vc_flushes), static_cast<unsigned long long>(g_vc_merged),
-                 static_cast<unsigned long long>(g_vc_merged_planes), static_cast<unsigned long long>(g_vc_dropped));
+                 static_cast<unsigned long long>(g_vc_merged_planes), static_cast<unsigned long long>(g_vc_dropped),
+                 static_cast<unsigned long long>(g_vc_overwritten), static_cast<unsigned long long>(g_vc_image_fills));
         std::string why;
         for (int w = 0; w < kVcwCount; ++w) {
             if (!g_vc_why[w]) continue;
@@ -28130,7 +28173,12 @@ static bool draw_impl(const GpuDraw& d) {
                 }
                 upscale_pass_cb_direct_locked(t_cb_direct);
                 if (t_cb_into) {
-                    // The copy's target in GENERAL, its old pixels let go (the rebuild writes all of it).
+                    // The copy's target in GENERAL, its old pixels let go (the rebuild writes all of it):
+                    // a clear still owed to it - the game's fill before the copy - is not made.
+                    if (t_cb_into->view_clear) {
+                        t_cb_into->view_clear = t_cb_into->view_clear_load = false;
+                        ++g_vc_overwritten;
+                    }
                     if (t_cb_into->managed_layout) {
                         rt_set_layout_locked(*t_cb_into, VK_IMAGE_LAYOUT_GENERAL, true);
                     } else {

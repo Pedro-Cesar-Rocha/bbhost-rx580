@@ -292,6 +292,16 @@ struct ComputePipeline {
     int fill_cb_sgpr = -1;    // user SGPR of the constant buffer V#
     std::uint32_t fill_cb_dw = 0;  // dword offset of the value in it
     bool fill_format = false;      // it stores with buffer_store_format_xyzw (through the V#'s format and select)
+    // An image "fill" shader (9a9cf8a9, ~0.16 ms a frame on an RX 580 over
+    // YEBIS's copy target): s_buffer_load_dwordx4 of the value, v_movs into
+    // an image_store of all four channels at (group << shift) + the thread's
+    // own coordinates, nothing else. Over a whole colour target it becomes the
+    // target's clear, owed until the image is next used (detect_image_fill).
+    bool image_fill = false;
+    int img_fill_t_sgpr = -1;       // user SGPR of the destination T#
+    int img_fill_cb_sgpr = -1;      // user SGPR of the constant buffer V#
+    std::uint32_t img_fill_cb_dw = 0;
+    std::uint32_t img_fill_shift = 0;  // the group id's shift: log2 of the group's width and height
     // A "copy" shader: buffer_load_format_x from one user-data V# and
     // buffer_store_format_x to another, nothing else. A copy out of a
     // render target becomes an image copy into a snapshot image.
@@ -2969,6 +2979,10 @@ bool render_htile_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t
 bool render_handle_fill_locked(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear,
                                std::uint32_t stencil_clear);
 std::string render_fill_stats();  // " fill-pending=N fill-applied=M"
+// A compute fill of the whole of the colour target at `base` (width x height,
+// one layer, RGBA16F) with `rgba`: the target's clear, owed until the image
+// is next used (lazy clears). False when no such target is there.
+bool render_image_fill_locked(std::uint64_t base, std::uint32_t width, std::uint32_t height, const float rgba[4]);
 // The colour a texture made at `va`, `bytes` long, of the live GX texture of
 // generation `gen` and write sequence `write_seq`, takes from the fill made
 // for that resource that met no image (host/fill_pending.h); false for none.

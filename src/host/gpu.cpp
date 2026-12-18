@@ -51,6 +51,7 @@
 #include <sys/stat.h>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -5771,6 +5772,57 @@ void detect_fill(const gcn::Program& prog, ComputePipeline& pl) {
     pl.fill_format = format_store;
 }
 
+// The image fill (ComputePipeline::image_fill): every instruction one of the
+// shape's - s_movs, the group ids shifted by one amount, v_add_i32 of them to
+// the thread's coordinates, one s_buffer_load_dwordx4 of the value, v_movs,
+// s_waitcnt/s_endpgm and one image_store of all four channels - so the
+// stores land at (group << shift) + thread and nowhere else.
+void detect_image_fill(const gcn::Program& prog, ComputePipeline& pl) {
+    int load_base = -1, t_sgpr = -1, shifts = 0, adds = 0;
+    std::uint32_t load_off = 0, shift = 0;
+    for (const gcn::Inst& in : prog.insts) {
+        switch (in.enc) {
+            case gcn::Enc::SOP1:
+                if (in.op != 3) return;  // s_mov_b32
+                break;
+            case gcn::Enc::SOP2:
+                // s_lshl_b32 by an inline constant 1..8, the same each time
+                if (in.op != 30 || in.src1 < 129 || in.src1 > 136) return;
+                if (shifts++ && shift != static_cast<std::uint32_t>(in.src1 - 128)) return;
+                shift = static_cast<std::uint32_t>(in.src1 - 128);
+                break;
+            case gcn::Enc::SOPP:
+                if (in.op != 1 && in.op != 12) return;  // s_endpgm, s_waitcnt
+                break;
+            case gcn::Enc::VOP2:
+                if (in.op != 37) return;  // v_add_i32
+                ++adds;
+                break;
+            case gcn::Enc::VOP1:
+                if (in.op != 1) return;  // v_mov_b32
+                break;
+            case gcn::Enc::SMRD:
+                if (in.op != 10 || !in.imm_flag || load_base >= 0) return;  // one s_buffer_load_dwordx4
+                load_base = in.src0;
+                load_off = static_cast<std::uint32_t>(in.imm);
+                break;
+            case gcn::Enc::MIMG:
+                if (in.op != 8 || in.dmask != 0xf || t_sgpr >= 0) return;  // one image_store of xyzw
+                t_sgpr = in.srsrc;
+                break;
+            default:
+                return;
+        }
+    }
+    if (load_base < 0 || t_sgpr < 0 || shifts != 2 || adds != 2) return;
+    if (t_sgpr + 7 >= 16 || load_base + 3 >= 16) return;  // both descriptors in user data
+    pl.image_fill = true;
+    pl.img_fill_t_sgpr = t_sgpr;
+    pl.img_fill_cb_sgpr = load_base;
+    pl.img_fill_cb_dw = load_off;
+    pl.img_fill_shift = shift;
+}
+
 void detect_copy(const gcn::Program& prog, ComputePipeline& pl) {
     int src = -1, dst = -1;
     bool other_memory = false;
@@ -6686,6 +6738,10 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
     }
     const gcn::TranslateOptions o = compute_options(d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes);
     detect_fill(prog, pl);
+    detect_image_fill(prog, pl);
+    if (pl.image_fill)
+        host_log("gpu: shader %s fills the image of the T# in user[%d:%d] (a whole colour target is cleared instead)", name.c_str(),
+                 pl.img_fill_t_sgpr, pl.img_fill_t_sgpr + 7);
     if (pl.fill) host_log("gpu: shader %s fills the V# in user[%d:%d] (render targets are cleared instead)", name.c_str(), pl.fill_dst_sgpr, pl.fill_dst_sgpr + 3);
     detect_copy(prog, pl);
     detect_image_copy(prog, pl);
@@ -10617,6 +10673,45 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             if (render_handle_fill_locked(base, bytes, rgba, d.depth_clear, d.stencil_clear)) {
                 t_dispatch_class = kDcFill;
                 particle_args_after_dispatch_locked();  // a fill may reset a particle counter
+                g.dispatches.fetch_add(1);
+                g_dispatch_fills.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+    // The image fill over a whole colour target (BBHOST_IMAGE_FILL=0: run as
+    // a shader, as before): its clear, owed until the image is next used, and
+    // dropped where the next to write it writes all of it - YEBIS's copy
+    // target, filled each frame before the copy (or checkerboard rendering's
+    // rebuild in its place) overwrites every texel.
+    static const bool image_fill_on = [] {
+        const char* e = std::getenv("BBHOST_IMAGE_FILL");
+        return !(e && e[0] == '0');
+    }();
+    if (pl.image_fill && image_fill_on && d.dim[2] == 1 && d.threads[2] == 1 && d.threads[0] == (1u << pl.img_fill_shift) &&
+        d.threads[1] == (1u << pl.img_fill_shift)) {
+        const std::uint32_t* t = &d.user_data[pl.img_fill_t_sgpr];
+        const std::uint32_t width = (t[2] & 0x3fff) + 1, height = ((t[2] >> 14) & 0x3fff) + 1;
+        const std::uint32_t dfmt = (t[1] >> 20) & 0x3f, nfmt = (t[1] >> 26) & 0xf, type = (t[3] >> 28) & 0xf;
+        const std::uint32_t* c = &d.user_data[pl.img_fill_cb_sgpr];
+        const std::uint64_t cb = (static_cast<std::uint64_t>(c[0]) | (static_cast<std::uint64_t>(c[1] & 0xff) << 32)) + pl.img_fill_cb_dw * 4;
+        // A 2D RGBA16F T#, its channels in order (dst_sel X Y Z W), the
+        // dispatch's groups covering it whole.
+        if (dfmt == 12 && nfmt == 7 && type == 9 && (t[3] & 0xfff) == 0xfac &&
+            static_cast<std::uint64_t>(d.dim[0]) * d.threads[0] >= width && static_cast<std::uint64_t>(d.dim[1]) * d.threads[1] >= height &&
+            hle_kernel_va_mapped(cb, 16)) {
+            float rgba[4];
+            std::memcpy(rgba, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cb)), 16);
+            const std::uint64_t base = tsharp_base(t);
+            if (std::isfinite(rgba[0]) && std::isfinite(rgba[1]) && std::isfinite(rgba[2]) && std::isfinite(rgba[3]) &&
+                render_image_fill_locked(base, width, height, rgba)) {
+                mark_surfaces_dirty_locked(base, static_cast<std::size_t>(width) * height * 8, false);
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1) < 4) {
+                    host_log("gpu: image fill %s of 0x%llx %ux%u with %g %g %g %g: the target's clear, owed until its next use", pl.name.c_str(),
+                             static_cast<unsigned long long>(base), width, height, rgba[0], rgba[1], rgba[2], rgba[3]);
+                }
+                t_dispatch_class = kDcFill;
                 g.dispatches.fetch_add(1);
                 g_dispatch_fills.fetch_add(1, std::memory_order_relaxed);
                 return true;
