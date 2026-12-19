@@ -316,6 +316,171 @@ void warn_deck_double_input() {
     host_message_show("Start bbhost from Steam: outside it, Deck buttons also send keys", 8.0f);
 }
 
+// The controller's outputs (host_pad_output) and gyroscope (host_pad_gyro).
+std::mutex g_padout_mu;
+PadOutput g_padout;
+std::atomic<std::uint64_t> g_padout_gen{0};  // 0: nothing asked yet - the controller is left as SDL has it
+std::atomic<float> g_padout_scale{1.0f};
+float pad_rumble_scale() { return g_padout_scale.load(std::memory_order_relaxed); }
+std::atomic<float> g_gyro_sens{0.0f}, g_gyro_deadzone{1.0f};
+std::atomic<std::uint32_t> g_gyro_flags{0};
+std::atomic<bool> g_gyro_live{false};
+std::atomic<std::uint32_t> g_mute_presses{0};
+
+// A DualSense's output report body as SDL takes it (SDL_SendGamepadEffect: its
+// DS5EffectsState_t, src/joystick/hidapi/SDL_hidapi_ps5.c): only the parts
+// whose enable bits are set change, so SDL's own rumble and light bar go on.
+struct DualSenseEffects {
+    std::uint8_t enable1, enable2;   // 0x04 right trigger, 0x08 left; 0x01 mic light, 0x10 pad lights
+    std::uint8_t rumble_right, rumble_left, headphone, speaker, mic, audio, mic_light, audio_mute;
+    std::uint8_t right_trigger[11], left_trigger[11];
+    std::uint8_t unknown1[6], enable3, unknown2[2], led_anim, led_brightness, pad_lights, red, green, blue;
+};
+static_assert(sizeof(DualSenseEffects) == 47, "SDL's DS5EffectsState_t");
+
+// What each controller was last sent, so a change alone goes out.
+struct PadSent {
+    SDL_JoystickID id = 0;
+    std::uint64_t gen = 0;
+    bool gyro_on = false;
+    std::uint64_t gyro_ts = 0;
+    float bias[3] = {};
+};
+std::vector<PadSent> g_pad_sent;
+double g_gyro_turned = 0.0;  // the exit report's: degrees the gyroscope turned the camera
+PadSent& pad_sent(SDL_JoystickID id) {
+    for (PadSent& s : g_pad_sent)
+        if (s.id == id) return s;
+    g_pad_sent.push_back(PadSent{id});
+    return g_pad_sent.back();
+}
+
+// Window thread, every pump: what changed to every controller. Given back
+// (light SDL's player colour, the lights under the touchpad its player light,
+// the triggers loose, the mute light off) when `give_back`.
+void pad_output_apply(bool give_back) {
+    const std::uint64_t gen = g_padout_gen.load(std::memory_order_relaxed);
+    if (give_back && gen == 0 && g_gyro_sens.load(std::memory_order_relaxed) <= 0.0f) return;  // never asked
+    const bool want_gyro = !give_back && g_gyro_sens.load(std::memory_order_relaxed) > 0.0f;
+    PadOutput out;
+    {
+        std::lock_guard<std::mutex> lk(g_padout_mu);
+        out = g_padout;
+    }
+    if (give_back) out = PadOutput{};
+    if (give_back)
+        for (const PadSent& s : g_pad_sent)
+            if (s.gyro_on)
+                host_log("gamepad: the gyroscope turned the camera %.0f degrees in all; it read %.2f %.2f %.2f degrees a "
+                         "second at rest (taken off)",
+                         g_gyro_turned, s.bias[0], s.bias[1], s.bias[2]);
+    std::lock_guard<std::mutex> lock(g_pads_mu);
+    for (SDL_Gamepad* g : g_pads) {
+        PadSent& s = pad_sent(SDL_GetGamepadID(g));
+        if (s.gyro_on != want_gyro && SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO)) {
+            s.gyro_on = want_gyro;
+            s.gyro_ts = 0;
+            const bool ok = SDL_SetGamepadSensorEnabled(g, SDL_SENSOR_GYRO, want_gyro);
+            host_log("gamepad: %s's gyroscope %s%s", SDL_GetGamepadName(g), want_gyro ? "on" : "off",
+                     ok ? "" : " - SDL refused");
+        }
+        if (s.gen == gen && !give_back) continue;
+        s.gen = gen;
+        const SDL_GamepadType type = SDL_GetGamepadType(g);
+        if (type != SDL_GAMEPAD_TYPE_PS5 && type != SDL_GAMEPAD_TYPE_PS4) continue;
+        // The light bar: the colour asked, or SDL's first player's blue.
+        if (out.light[0] >= 0)
+            SDL_SetGamepadLED(g, static_cast<Uint8>(out.light[0]), static_cast<Uint8>(out.light[1]), static_cast<Uint8>(out.light[2]));
+        else
+            SDL_SetGamepadLED(g, 0x00, 0x00, 0x40);
+        if (type != SDL_GAMEPAD_TYPE_PS5) continue;
+        DualSenseEffects fx{};
+        fx.enable1 = 0x04 | 0x08;
+        fx.enable2 = 0x01 | 0x10;
+        fx.right_trigger[0] = fx.left_trigger[0] = 0x05;  // loose
+        if (out.triggers) {
+            std::memcpy(fx.right_trigger, out.right_trigger, 11);
+            std::memcpy(fx.left_trigger, out.left_trigger, 11);
+        }
+        fx.mic_light = static_cast<std::uint8_t>(out.mute_led > 0 ? out.mute_led : 0);
+        fx.pad_lights = static_cast<std::uint8_t>(out.player_leds >= 0 ? out.player_leds & 0x1f : 0x04);  // SDL's first player: the middle one
+        if (!SDL_SendGamepadEffect(g, &fx, sizeof(fx))) {
+            static int said = 0;
+            if (said++ < 4) host_log("gamepad: %s took no effects (%s)", SDL_GetGamepadName(g), SDL_GetError());
+        }
+    }
+}
+
+// A gyroscope reading: the camera's turn since the last, in degrees, added for
+// the camera's next update (engine/mouse_camera_step.h g_gyro).
+void pad_gyro_event(const SDL_GamepadSensorEvent& e) {
+    if (e.sensor != SDL_SENSOR_GYRO) return;
+    PadSent* sp = nullptr;
+    for (PadSent& s : g_pad_sent)
+        if (s.id == e.which) sp = &s;
+    if (!sp) return;
+    PadSent& s = *sp;
+    const std::uint64_t ts = e.sensor_timestamp;
+    const std::uint64_t last = s.gyro_ts;
+    s.gyro_ts = ts;
+    if (!last || ts <= last) return;
+    float dt = static_cast<float>(ts - last) * 1e-9f;
+    if (dt > 0.05f) dt = 0.05f;  // a gap: no long turn out of it
+    constexpr float kDeg = 57.2957795f;
+    float w[3] = {e.data[0] * kDeg, e.data[1] * kDeg, e.data[2] * kDeg};  // pitch, yaw, roll: degrees a second
+    // The rest the gyroscope reads still, learnt while it is nearly still (two
+    // seconds' average), taken off every reading.
+    if (std::fabs(w[0]) < 2.5f && std::fabs(w[1]) < 2.5f && std::fabs(w[2]) < 2.5f)
+        for (int i = 0; i < 3; ++i) s.bias[i] += (w[i] - s.bias[i]) * std::min(1.0f, dt * 0.5f);
+    for (int i = 0; i < 3; ++i) w[i] -= s.bias[i];
+    // The camera has to be the player's and turning: no menu, no text box,
+    // the camera updating (not a load or a cutscene, which would leave a
+    // turn waiting for it).
+    static std::uint64_t updates_seen = 0;
+    static std::uint64_t updates_at = 0;
+    const std::uint64_t updates = mouse_camera::g_updates.load(std::memory_order_relaxed);
+    if (updates != updates_seen) {
+        updates_seen = updates;
+        updates_at = ts;
+    }
+    const float sens = g_gyro_sens.load(std::memory_order_relaxed);
+    const std::uint32_t flags = g_gyro_flags.load(std::memory_order_relaxed);
+    if (sens <= 0.0f || !g_gyro_live.load(std::memory_order_relaxed) || ts - updates_at > 100000000ull) {
+        mouse_camera::g_gyro.store(0, std::memory_order_relaxed);
+        return;
+    }
+    if (flags & kPadGyroTouchPause) {
+        if (SDL_Gamepad* g = SDL_GetGamepadFromID(e.which)) {
+            bool down = false;
+            for (int f = 0; f < SDL_GetNumGamepadTouchpadFingers(g, 0) && !down; ++f)
+                SDL_GetGamepadTouchpadFinger(g, 0, f, &down, nullptr, nullptr, nullptr);
+            if (down) return;
+        }
+    }
+    // Right and down positive: turning the controller left (yaw up) or
+    // tilting it left (roll up) turns the camera left; its top tilted up
+    // (pitch up) looks up.
+    float right = flags & kPadGyroYawRoll ? -(w[1] + w[2]) : flags & kPadGyroRoll ? -w[2] : -w[1];
+    float down = -w[0];
+    // Under half the dead zone nothing - a controller on the desk or a
+    // resting hand turns nothing at all - and eased in up to it, so a slow aim
+    // still turns.
+    const float dz = g_gyro_deadzone.load(std::memory_order_relaxed);
+    const float speed = std::sqrt(right * right + down * down);
+    if (dz > 0.0f && speed < dz) {
+        const float k = (speed - 0.5f * dz) / (0.5f * dz);
+        if (k <= 0.0f) return;
+        right *= k;
+        down *= k;
+    }
+    if (flags & kPadGyroInvertX) right = -right;
+    if (flags & kPadGyroInvertY) down = -down;
+    const float gx = right * dt * sens, gy = down * dt * sens;
+    if (gx == 0.0f && gy == 0.0f) return;
+    mouse_camera::add(mouse_camera::g_gyro, gx, gy);
+    g_gyro_turned += std::fabs(gx) + std::fabs(gy);
+}
+
 void pad_open(SDL_JoystickID id) {
     if (pads_ignored() || !pad_matches(id)) return;
     std::lock_guard<std::mutex> lock(g_pads_mu);
@@ -324,6 +489,8 @@ void pad_open(SDL_JoystickID id) {
     }
     if (SDL_Gamepad* g = SDL_OpenGamepad(id)) {
         g_pads.push_back(g);
+        pad_sent(id).gen = 0;  // the outputs asked for go to it too
+        pad_sent(id).gyro_on = false;
         const char* path = SDL_GetGamepadPath(g);
         host_log("gamepad: %s connected (id %u, %s; %zu in all)", SDL_GetGamepadName(g), static_cast<unsigned>(id),
                  path ? path : "no path", g_pads.size());
@@ -3064,7 +3231,11 @@ bool host_window_pump() {
             case SDL_EVENT_GAMEPAD_ADDED:
                 pad_open(e.gdevice.which);
                 break;
+            case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+                pad_gyro_event(e.gsensor);
+                break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+                if (e.gbutton.button == SDL_GAMEPAD_BUTTON_MISC1) g_mute_presses.fetch_add(1, std::memory_order_relaxed);
                 note_input(InputDevice::Pad);
                 g_last_pad_press = std::chrono::steady_clock::now();
                 // A text box takes a controller's confirm as Enter and its
@@ -3103,6 +3274,7 @@ bool host_window_pump() {
                 break;
         }
     }
+    pad_output_apply(false);
     update_pad();
     // BBHOST_IME_TEST=1: open the text box at startup, so the overlay's font
     // and layout can be seen without reaching character creation. It opens as
@@ -3819,6 +3991,8 @@ void host_window_stop() {
         host_gpu_queue_unlock();
         host_gpu_unlock();
     }
+    pad_output_apply(true);  // the lights and triggers as they were, not left as the game left them
+    if (g_padout_gen.load(std::memory_order_relaxed)) SDL_Delay(50);  // SDL's rumble thread sends it before the close
     {
         std::lock_guard<std::mutex> lock(g_pads_mu);
         for (SDL_Gamepad* g : g_pads) SDL_CloseGamepad(g);
@@ -4092,13 +4266,63 @@ bool host_pad_present() {
 void host_pad_rumble(std::uint8_t small, std::uint8_t large) {
 #if defined(BBHOST_HAVE_SDL3)
     std::lock_guard<std::mutex> lock(g_pads_mu);
+    const float scale = pad_rumble_scale();
+    const auto level = [scale](std::uint8_t v) {
+        const float l = static_cast<float>(v) * 257.0f * scale;
+        return static_cast<Uint16>(l > 65535.0f ? 65535.0f : l);
+    };
     for (SDL_Gamepad* g : g_pads) {
-        SDL_RumbleGamepad(g, static_cast<Uint16>(small) * 257, static_cast<Uint16>(large) * 257, 100);
+        SDL_RumbleGamepad(g, level(small), level(large), 100);
     }
 #else
     (void)small;
     (void)large;
 #endif
+}
+
+#if defined(BBHOST_HAVE_SDL3)
+void host_pad_output(const PadOutput& out) {
+    std::lock_guard<std::mutex> lk(g_padout_mu);
+    g_padout = out;
+    g_padout_scale.store(out.rumble_scale, std::memory_order_relaxed);
+    g_padout_gen.fetch_add(1, std::memory_order_relaxed);
+}
+
+void host_pad_gyro(float sensitivity, std::uint32_t flags, float deadzone) {
+    g_gyro_sens.store(sensitivity, std::memory_order_relaxed);
+    g_gyro_flags.store(flags, std::memory_order_relaxed);
+    g_gyro_deadzone.store(deadzone, std::memory_order_relaxed);
+}
+
+void host_pad_gyro_live(bool live) { g_gyro_live.store(live, std::memory_order_relaxed); }
+#else
+void host_pad_output(const PadOutput&) {}
+void host_pad_gyro(float, std::uint32_t, float) {}
+void host_pad_gyro_live(bool) {}
+#endif
+
+PadInfo host_pad_info() {
+    PadInfo info;
+#if defined(BBHOST_HAVE_SDL3)
+    info.mute_presses = g_mute_presses.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_pads_mu);
+    for (SDL_Gamepad* g : g_pads) {
+        const SDL_GamepadType type = SDL_GetGamepadType(g);
+        const int kind = type == SDL_GAMEPAD_TYPE_PS5 ? 1 : type == SDL_GAMEPAD_TYPE_PS4 ? 2 : 3;
+        if (info.kind != 0 && kind >= info.kind) continue;  // a DualSense first, then a DualShock 4
+        info.kind = kind;
+        int percent = -1;
+        const SDL_PowerState power = SDL_GetGamepadPowerInfo(g, &percent);
+        info.battery = percent;
+        info.power = power == SDL_POWERSTATE_ON_BATTERY ? 1
+                     : power == SDL_POWERSTATE_CHARGING ? 2
+                     : power == SDL_POWERSTATE_CHARGED  ? 3
+                     : power == SDL_POWERSTATE_NO_BATTERY ? 4
+                                                          : 0;
+        info.gyro = SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO);
+    }
+#endif
+    return info;
 }
 
 void host_present(int buffer_index, std::uint64_t display_va, unsigned display_w, unsigned display_h, const PresentFlip& flip) {

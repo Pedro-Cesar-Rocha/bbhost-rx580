@@ -1266,6 +1266,83 @@ int api_screen_shapes(const char* name, const BbScreenTri* tris, std::size_t n) 
     return 0;
 }
 
+// The controller's outputs and gyroscope (plugin API 31): one asker each, the
+// last call's; given back when it lets go or is turned off (plugins_padout_drop).
+std::mutex g_padout_mu;
+std::string g_padout_owner, g_gyro_owner;
+
+int api_pad_output(const char* name, const BbPadOutput* out) {
+    if (!name || !*name) return 1;
+    if (out && out->size < 8) return 1;
+    {
+        const auto it = std::find_if(g_plugins.begin(), g_plugins.end(), [&](const Plugin& p) { return p.name == name; });
+        if (it == g_plugins.end()) return 1;
+    }
+    std::lock_guard<std::mutex> lk(g_padout_mu);
+    BbPadOutput o{};
+    if (out) std::memcpy(&o, out, std::min<std::size_t>(out->size, sizeof(o)));
+    if (!out) {
+        if (g_padout_owner != name) return 0;
+        g_padout_owner.clear();
+    } else {
+        if (g_padout_owner != name) host_log("plugin: %s has the controller's lights and triggers", name);
+        g_padout_owner = name;
+    }
+    PadOutput h;
+    if (o.set & BB_PADOUT_LIGHT)
+        for (int i = 0; i < 3; ++i) h.light[i] = o.light[i];
+    if (o.set & BB_PADOUT_PLAYER_LEDS) h.player_leds = o.player_leds & 0x1f;
+    if (o.set & BB_PADOUT_MUTE_LED) h.mute_led = std::min<int>(o.mute_led, 2);
+    if (o.set & BB_PADOUT_TRIGGERS) {
+        h.triggers = true;
+        std::memcpy(h.left_trigger, o.left_trigger, 11);
+        std::memcpy(h.right_trigger, o.right_trigger, 11);
+    }
+    if (o.set & BB_PADOUT_RUMBLE) h.rumble_scale = std::clamp(o.rumble_scale, 0.0f, 2.0f);
+    host_pad_output(h);
+    return 0;
+}
+
+int api_pad_info(BbPadInfo* out) {
+    if (!out || out->size < 8) return 1;
+    const PadInfo h = host_pad_info();
+    BbPadInfo o{};
+    o.kind = static_cast<std::uint32_t>(h.kind);
+    o.battery = h.battery;
+    o.power = static_cast<std::uint32_t>(h.power);
+    o.mute_presses = h.mute_presses;
+    o.has_gyro = h.gyro ? 1 : 0;
+    o.size = std::min<std::uint32_t>(out->size, sizeof(BbPadInfo));
+    std::memcpy(out, &o, o.size);
+    return 0;
+}
+
+int api_pad_gyro(const char* name, const BbPadGyro* gyro) {
+    if (!name || !*name || (gyro && gyro->size < 8)) return 1;
+    {
+        const auto it = std::find_if(g_plugins.begin(), g_plugins.end(), [&](const Plugin& p) { return p.name == name; });
+        if (it == g_plugins.end()) return 1;
+    }
+    std::lock_guard<std::mutex> lk(g_padout_mu);
+    BbPadGyro g{};
+    if (gyro) std::memcpy(&g, gyro, std::min<std::size_t>(gyro->size, sizeof(g)));
+    if (!gyro || !(g.sensitivity > 0.0f)) {
+        if (!g_gyro_owner.empty() && g_gyro_owner != name) return 0;
+        g_gyro_owner.clear();
+        host_pad_gyro(0.0f, 0, 0.0f);
+        return 0;
+    }
+    g_gyro_owner = name;
+    std::uint32_t f = 0;
+    if (g.flags & BB_GYRO_INVERT_X) f |= kPadGyroInvertX;
+    if (g.flags & BB_GYRO_INVERT_Y) f |= kPadGyroInvertY;
+    if (g.flags & BB_GYRO_ROLL) f |= kPadGyroRoll;
+    if (g.flags & BB_GYRO_YAW_ROLL) f |= kPadGyroYawRoll;
+    if (g.flags & BB_GYRO_TOUCH_PAUSE) f |= kPadGyroTouchPause;
+    host_pad_gyro(std::min(g.sensitivity, 20.0f), f, std::clamp(g.deadzone, 0.0f, 30.0f));
+    return 0;
+}
+
 int api_key_bound(std::uint16_t scancode) {
     if (scancode == 0) return 0;
     // A plugin's own keys work in play, where a menu's actions press nothing
@@ -1878,6 +1955,7 @@ const BbHostApi g_api = {
     &api_panel_rows, &api_panel_value, &api_panel_open,
     &api_cutscene,
     &api_screen_shapes,
+    &api_pad_output, &api_pad_info, &api_pad_gyro,
 };
 
 std::string read_file(const std::string& path) {
@@ -2273,6 +2351,8 @@ void plugins_frame() {
                 drop_look(r.name);  // and its look
                 plugin_panel_hide(r.name);  // and its panel
                 host_plugin_take_drop(r.name.c_str());  // and the controls it takes
+                api_pad_output(r.name.c_str(), nullptr);  // and the controller's lights and triggers
+                api_pad_gyro(r.name.c_str(), nullptr);  // and its gyroscope
             }
             host_log("plugin: %s turned %s", r.name.c_str(), on ? "on" : "off");
             if (render_hooks_plugin_on(r.name, on)) republish_settings();

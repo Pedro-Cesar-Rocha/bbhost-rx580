@@ -306,6 +306,7 @@ bb_plugin(lohit plugins/lohit/lohit.cpp)
 bb_plugin(ps1 plugins/ps1/ps1.cpp)
 bb_plugin(iso plugins/iso/iso.cpp)
 bb_plugin(hunter_cam plugins/hunter_cam/hunter_cam.cpp)
+bb_plugin(dualsense plugins/dualsense/dualsense.cpp)
 # The Debug Menu plugin carries its glyphs (plugins/debug_menu/font14.bin,
 # tools/make_debug_font.py) as bytes: build/gen/debug_font14.inc, rewritten
 # only when the file changes.

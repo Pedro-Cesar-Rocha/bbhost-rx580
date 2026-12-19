@@ -229,6 +229,44 @@ bool host_text_entry_open();
 // no key it can play.
 bool host_test_keys_play(const char* path);
 void host_pad_rumble(std::uint8_t small, std::uint8_t large);
+
+// The controller's own outputs and motion beyond the game's vibration (plugin
+// API 31, pad_output, pad_info, pad_gyro): a DualSense's light bar, the five
+// lights under its touchpad, its mute button's light and its adaptive
+// triggers, a DualShock 4's light bar, and both's gyroscope turning the
+// camera. Any thread: they are written to every controller from the window's
+// thread, on change, and given back (the lights SDL's, the triggers loose) as
+// the asker lets go and as bbhost closes.
+struct PadOutput {
+    int light[3] = {-1, -1, -1};   // red, green, blue; -1: SDL's own
+    int player_leds = -1;          // bit 0 the leftmost of the five; -1: SDL's own
+    int mute_led = -1;             // 0 off, 1 lit, 2 pulsing; -1: off
+    bool triggers = false;         // left and right below; false: both loose
+    std::uint8_t left_trigger[11] = {}, right_trigger[11] = {};
+    float rumble_scale = 1.0f;     // the game's vibration times this
+};
+void host_pad_output(const PadOutput& out);
+// The gyroscope turning the camera: `sensitivity` the camera's degrees for each
+// of the controller's (0: off), flags kPadGyro*, the speed under `deadzone`
+// (degrees a second) eased to nothing.
+enum : std::uint32_t {
+    kPadGyroInvertX = 1,
+    kPadGyroInvertY = 2,
+    kPadGyroRoll = 4,       // left and right by tilting the controller, not turning it
+    kPadGyroYawRoll = 8,    // by either
+    kPadGyroTouchPause = 16,  // a finger on the touchpad holds it (lift the controller back with it)
+};
+void host_pad_gyro(float sensitivity, std::uint32_t flags, float deadzone);
+// For the pad read: whether the camera is the player's (no menu, no text box).
+void host_pad_gyro_live(bool live);
+struct PadInfo {
+    int kind = 0;      // 0 none, 1 DualSense, 2 DualShock 4, 3 another
+    int battery = -1;  // percent, -1 unknown
+    int power = 0;     // 0 unknown, 1 on its battery, 2 charging, 3 charged, 4 wired, no battery
+    std::uint32_t mute_presses = 0;  // the mute button's presses since bbhost started
+    bool gyro = false; // a controller with a gyroscope
+};
+PadInfo host_pad_info();
 // A gamepad is open. What the port shows for a button prompt follows it when
 // the setting is on Auto (engine/key_prompts.h).
 bool host_pad_present();

@@ -38,7 +38,7 @@
 extern "C" {
 #endif
 
-#define BB_PLUGIN_API_VERSION 30
+#define BB_PLUGIN_API_VERSION 31
 
 #if defined(_WIN32)
 #define BB_PLUGIN_EXPORT __declspec(dllexport)
@@ -486,6 +486,55 @@ typedef struct BbPanel {
                                   menu that holds `page` (BB_OPT_MENU), or all its pages without one */
     uint32_t page_count;
 } BbPanel;
+/* Version 31: the controller's own lights, triggers, motion and power (pad_output, pad_info, pad_gyro) - a
+ * DualSense's light bar, the five lights under its touchpad, its mute button's light and its adaptive
+ * triggers; a DualShock 4's light bar; both's gyroscope. */
+#define BB_PADOUT_LIGHT 1u        /* light */
+#define BB_PADOUT_PLAYER_LEDS 2u  /* player_leds */
+#define BB_PADOUT_MUTE_LED 4u     /* mute_led */
+#define BB_PADOUT_TRIGGERS 8u     /* left_trigger, right_trigger */
+#define BB_PADOUT_RUMBLE 16u      /* rumble_scale */
+typedef struct BbPadOutput {
+    uint32_t size;              /* sizeof(BbPadOutput) */
+    uint32_t set;               /* BB_PADOUT_* this asks for; the others are given back (SDL's light, loose
+                                   triggers, the mute light off, the game's vibration as it is) */
+    uint8_t light[3];           /* the light bar's red, green, blue */
+    uint8_t player_leds;        /* the five lights under the touchpad, bit 0 the leftmost */
+    uint8_t mute_led;           /* 0 off, 1 lit, 2 pulsing */
+    uint8_t left_trigger[11];   /* a DualSense trigger effect as the controller takes it: its mode first (0x05
+                                   loose, 0x21 feedback, 0x25 weapon, 0x26 vibration - see plugins/dualsense) */
+    uint8_t right_trigger[11];
+    float rumble_scale;         /* the game's vibration times this, 0..2 */
+} BbPadOutput;
+#define BB_PAD_KIND_NONE 0
+#define BB_PAD_KIND_DUALSENSE 1
+#define BB_PAD_KIND_DUALSHOCK4 2
+#define BB_PAD_KIND_OTHER 3
+#define BB_PAD_POWER_UNKNOWN 0
+#define BB_PAD_POWER_BATTERY 1
+#define BB_PAD_POWER_CHARGING 2
+#define BB_PAD_POWER_CHARGED 3
+#define BB_PAD_POWER_WIRED 4
+typedef struct BbPadInfo {
+    uint32_t size;          /* set it to sizeof(BbPadInfo) */
+    uint32_t kind;          /* BB_PAD_KIND_*: a DualSense if one is connected, else a DualShock 4, ... */
+    int32_t battery;        /* percent, -1 unknown */
+    uint32_t power;         /* BB_PAD_POWER_* */
+    uint32_t mute_presses;  /* the DualSense's mute button's presses since bbhost started (the game reads none) */
+    uint32_t has_gyro;
+} BbPadInfo;
+#define BB_GYRO_INVERT_X 1u
+#define BB_GYRO_INVERT_Y 2u
+#define BB_GYRO_ROLL 4u          /* left and right by tilting the controller, not turning it */
+#define BB_GYRO_YAW_ROLL 8u      /* by either */
+#define BB_GYRO_TOUCH_PAUSE 16u  /* a finger on the touchpad holds the camera */
+typedef struct BbPadGyro {
+    uint32_t size;          /* sizeof(BbPadGyro) */
+    uint32_t flags;         /* BB_GYRO_* */
+    float sensitivity;      /* the camera's degrees for each of the controller's; 0 off */
+    float deadzone;         /* degrees a second under which a turn is eased to nothing */
+} BbPadGyro;
+
 /* Version 30: a triangle of a plugin's 2D over the picture (screen_shapes):
  * its corners in the game's picture, 0 to 1 across (x, from the left) and
  * down (y, from the top), whatever the window's or the picture's size; its
@@ -1218,6 +1267,16 @@ typedef struct BbHostApi {
      * also while the plugin is off. At most 2048 triangles. Main thread. 0 on
      * success; 1 for a bad argument, too many, or a plugin that is off. */
     int (*screen_shapes)(const char* name, const BbScreenTri* tris, size_t n);
+
+    /* Version 31: the controller's own outputs (BbPadOutput) for the plugin named `name`, written to every
+     * DualSense and DualShock 4 on change; `out` NULL (or the plugin turned off) gives them back. One asker:
+     * the last call holds. Any thread. 0 on success; 1 for an unknown plugin or a size under 8. */
+    int (*pad_output)(const char* name, const BbPadOutput* out);
+    /* The controller connected (BbPadInfo) into *out (set out->size first). Any thread. 0 on success. */
+    int (*pad_info)(BbPadInfo* out);
+    /* The gyroscope turning the game's follow camera (BbPadGyro) - on top of the stick, never locked on,
+     * never in a menu; NULL (or the plugin turned off) stops it. Any thread. 0 on success. */
+    int (*pad_gyro)(const char* name, const BbPadGyro* gyro);
 } BbHostApi;
 
 #define BB_SNAP_PIXELS 0xffffffffu /* version 18: scene_snap's grid the 3D's own pixels */

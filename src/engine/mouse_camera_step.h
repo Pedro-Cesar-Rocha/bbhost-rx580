@@ -77,6 +77,11 @@ inline int setting_from_ds3(int setting) {
 // and unaccelerated like the DirectInput counts DS3 reads. Motion from before
 // camera mode began is not in it (host/window.cpp).
 inline std::atomic<std::uint64_t> g_counts{0};
+// The controller's gyroscope (host/window.cpp, host_pad_gyro): degrees, right
+// and down positive, since the camera last took them. Turned by as they are -
+// no sensitivity or inversion of the mouse's - and on top of the stick's
+// turn, as a gyro adds to a stick; never a lock-on flick.
+inline std::atomic<std::uint64_t> g_gyro{0};
 
 // What the pad read publishes on every read: the degrees a count at the
 // sensitivity set (float bits), and these flags.
@@ -94,6 +99,7 @@ inline std::atomic<std::uint32_t> g_flags{0};
 // at its start, and whether the free camera ran in the update before.
 struct Frame {
     float dx = 0.0f, dy = 0.0f;
+    float gx = 0.0f, gy = 0.0f;  // the gyroscope's degrees
     bool free_before = false;
     bool hold = false;  // auto-rotation held in this update (kHoldAutoRotation as it began)
 };
@@ -139,11 +145,13 @@ inline void begin_update() {
     unpack(g_counts.exchange(0, std::memory_order_acq_rel), dx, dy);
     g_frame.dx = dx;
     g_frame.dy = dy;
+    unpack(g_gyro.exchange(0, std::memory_order_acq_rel), g_frame.gx, g_frame.gy);
     g_frame.hold = (g_flags.load(std::memory_order_relaxed) & kHoldAutoRotation) != 0;
     if (g_frame.hold) g_held.fetch_add(1, std::memory_order_relaxed);
     g_frame.free_before = __atomic_load_n(&bb_mouse_camera_free_now, __ATOMIC_RELAXED) != 0;
     __atomic_store_n(&bb_mouse_camera_free_now, 0, __ATOMIC_RELAXED);
     if (!g_frame.free_before) {
+        g_frame.gx = g_frame.gy = 0.0f;  // locked on: the gyroscope turns nothing
         if (dx != 0.0f || dy != 0.0f) add(g_flick_counts, dx, dy);
         g_flick_updates.fetch_add(1, std::memory_order_relaxed);
     }
@@ -162,12 +170,14 @@ inline bool held() { return g_frame.hold; }
 // limits and the yaw kept within a turn either way. Whether it turned (the
 // update then had camera input, as a stick that turned it does).
 inline bool turn(float stick_pitch, float stick_yaw, float& pitch, float& yaw, float pitch_min, float pitch_max) {
-    const float dx = g_frame.dx, dy = g_frame.dy;
+    float dx = g_frame.dx, dy = g_frame.dy;
+    const float gx = g_frame.gx, gy = g_frame.gy;
     if (stick_pitch != 0.0f || stick_yaw != 0.0f) {
         if (dx != 0.0f || dy != 0.0f) g_stick_frames.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        if (gx == 0.0f && gy == 0.0f) return false;
+        dx = dy = 0.0f;  // the stick's turn and the gyroscope's, not the mouse's
     }
-    if (dx == 0.0f && dy == 0.0f) return false;
+    if (dx == 0.0f && dy == 0.0f && gx == 0.0f && gy == 0.0f) return false;
     constexpr float kRadiansPerDegree = 0.0174532924f;  // DS3's constant, the float of pi/180
     constexpr float kPi = 3.14159274f, kTwoPi = 6.28318548f;
     const std::uint32_t flags = g_flags.load(std::memory_order_relaxed);
@@ -180,6 +190,8 @@ inline bool turn(float stick_pitch, float stick_yaw, float& pitch, float& yaw, f
     const float mouse_yaw = ((flags & kInvertX) ? 1.0f : -1.0f) * dx * per_count;
     pitch -= mouse_pitch * kRadiansPerDegree;
     yaw -= mouse_yaw * kRadiansPerDegree;
+    pitch += gy * kRadiansPerDegree;
+    yaw += gx * kRadiansPerDegree;
     pitch = pitch_min > pitch ? pitch_min : (pitch_max < pitch ? pitch_max : pitch);
     // The game reads the yaw back from where the camera is each update, which
     // bounds it; while auto-rotation is held it does not, so the mouse bounds

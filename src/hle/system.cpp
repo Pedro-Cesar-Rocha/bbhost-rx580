@@ -1776,6 +1776,10 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
         if (want != host_mouse_relative()) {
             host_mouse_set_relative(want);
         }
+        // The controller's gyroscope turns the camera while it is the
+        // player's: no menu, no text box, no plugin's menu.
+        host_pad_gyro_live(!host_options_open() && !ingame_menu_open() && !menu_pointer_in_menu() &&
+                           !host_text_entry_open() && !plugin_panel_shown());
         // On **change**, not on the first few polls. Capped-at-N logging
         // reported "camera mode off" three times during boot - when a menu
         // really was open - and read as the feature being broken while it was
