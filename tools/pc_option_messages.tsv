@@ -144,6 +144,10 @@
 117075	(16:3) 11520x2160 (three 16:9 screens)
 117076	(64:9) 7680x1080 (three 21:9 screens)
 117077	(43:6) 10320x1440 (three 21:9 screens)
+117078	(16:9) 2048x1152
+117079	(16:9) 2176x1224
+117080	(16:9) 2304x1296
+117081	(16:9) 2432x1368
 118000	Mouse Camera	The mouse turns the camera outside menus.
 118004	Field of View	How wide the camera sees. 0 is the game's own; each step widens it 5%.
 118001	Mouse Sensitivity	How far the mouse turns the camera. Each step turns it about half again as far.
