@@ -24745,6 +24745,35 @@ bool stretch_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si
     }
     return true;
 }
+// The HUD and the menus above 1080 lines: Scaleform samples many of its
+// bitmaps nearest - the item icons (80x80), the slots' and bars' atlas - as a
+// Flash bitmap without smoothing is drawn, which is texel for texel at the
+// 1920x1080 the movies were made for. At another size every one is scaled
+// (1.33x at 2560x1440), and nearest repeats some texels and drops others:
+// blocky icons, jagged frames, grainy panels. Their samplers are made linear
+// there (sampler_linear: the mip mode as it was), as the console's picture
+// brought up to such a screen would be smoothed; the text's glyphs are linear
+// already. BBHOST_UI_LINEAR=0: as the game has them. False in a run part's
+// draw that stopped for a sampler to be made in order.
+bool ui_samplers(const DrawState& s, bool scaleform, StageImages& si) {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_UI_LINEAR");
+        return !(e && e[0] == '0');
+    }();
+    if (!on || !scaleform || !s.color[0] || (s.color[0]->width == 1920 && s.color[0]->height == 1080)) return true;
+    for (VkSampler& smp : si.samplers) {
+        if (!smp) continue;  // unresolved: the dummy is bound
+        const VkSampler l = sampler_linear(smp);
+        if (!l) return false;  // a run part's draw: made in order
+        smp = l;
+    }
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true))
+        host_log("render: the HUD's and the menus' bitmaps filtered linearly at %ux%u (Scaleform's nearest is texel for texel only "
+                 "at 1920x1080)", s.color[0]->width, s.color[0]->height);
+    return true;
+}
+
 // BBHOST_UPSCALE_JITTER=0: the upscaler with no jitter (a test of the rest);
 // =neg: the draws moved the other way from what the upscaler is told (a test:
 // the picture should go soft and shimmer).
@@ -25447,7 +25476,9 @@ static bool draw_impl(const GpuDraw& d) {
         const char* e = std::getenv("BBHOST_SF_SNAPSHOT");
         return !(e && e[0] == '0');
     }();
-    t_snapshot_cbs = sf_snapshot && d.gx_token && d.gx_token_kind && std::strcmp(d.gx_token_kind, "scaleform") == 0;
+    // Scaleform's: the HUD and the menus (ui_samplers, the parts' table below).
+    const bool scaleform = d.gx_token && d.gx_token_kind && std::strcmp(d.gx_token_kind, "scaleform") == 0;
+    t_snapshot_cbs = sf_snapshot && scaleform;
     const GxDrawRecords* gx_records = d.gx && d.gx_render && d.gx_objects ? d.gx_objects->records : nullptr;
     const GxStageRecords* gx_stage[2] = {gx_records ? &gx_records->stage[s.gs ? kGxRecordGs : 0] : nullptr, gx_records ? &gx_records->stage[1] : nullptr};
     if (glitch_on()) {
@@ -25954,6 +25985,9 @@ static bool draw_impl(const GpuDraw& d) {
     if (!look_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
     // With no upscaler, the 3D drawn smaller brought up linearly (stretch_samplers).
     if (!stretch_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
+    // Scaleform's nearest bitmaps filtered linearly off 1080 lines (ui_samplers).
+    if (!ui_samplers(s, scaleform, stage_images[1]))
+        return false;  // a run part's draw: made in order
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
@@ -26726,7 +26760,17 @@ static bool draw_impl(const GpuDraw& d) {
         // drawn there.
         const bool ahead = run_part();
         bool would_change = false;
-        drs_scale = drs_viewport_draw_scale(bases, ws, hs, 9, ahead, &would_change);
+        // Scaleform's are the 2D's, drawn whole: its masks - stencil only,
+        // no colour target, into the scene's depth (the inventory's item
+        // icons are clipped by them) - were drawn into the 3D's part, half
+        // the width under checkerboard rendering, and the icons then showed
+        // only where the shrunken masks fell. The table keeps the 3D's part
+        // of that depth. BBHOST_DRS_UI_WHOLE=0: as before.
+        static const bool ui_whole = [] {
+            const char* e = std::getenv("BBHOST_DRS_UI_WHOLE");
+            return !(e && e[0] == '0');
+        }();
+        if (!(scaleform && ui_whole)) drs_scale = drs_viewport_draw_scale(bases, ws, hs, 9, ahead, &would_change);
         if (would_change && run_part_stop(kRunStopRare)) return false;
     }
     for (int st = 0; st < 2; ++st) {
