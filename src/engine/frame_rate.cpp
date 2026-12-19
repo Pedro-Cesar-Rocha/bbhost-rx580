@@ -2002,6 +2002,50 @@ LatencyGate g_latency = [] {
     return g;
 }();
 
+// The GPU gate, at every frame rate: a frame does not start - nor read the
+// pad - while more than `most` of the frames the game has ended are still
+// unfinished on the GPU (hle_video_wait_gpu_frames). The flips' own count
+// above sees only the game's swap chain; past it, frames recorded by the
+// command processor wait in the GPU's queue. Where the GPU limits (Central
+// Yharnam's street in combat on an RX 580, capped at 60) the main loop ran
+// two or three frames ahead of it and a press waited ~42 ms from the frame
+// start that read it to its present (BBHOST_UNCAP's flips at once: ~50).
+// One unfinished keeps the GPU fed while the next frame is made. Not on a
+// loading screen; a wait gives up after 50 ms. BBHOST_GPU_GATE: the most
+// unfinished (1 by default), or "off".
+struct GpuGate {
+    int most = 1;  // -1: off
+    std::uint64_t frames = 0, held = 0, held_ns = 0, timeouts = 0, windows = 0;
+};
+GpuGate g_gpu_gate = [] {
+    GpuGate g;
+    if (const char* e = std::getenv("BBHOST_GPU_GATE"); e && *e) {
+        if (e[0] >= '0' && e[0] <= '9') g.most = std::clamp(std::atoi(e), 0, 8);
+        else g.most = -1;
+    }
+    return g;
+}();
+
+void gpu_gate() {
+    GpuGate& g = g_gpu_gate;
+    if (g.most < 0 || loading_screen_up()) return;
+    bool gave_up = false;
+    const std::uint64_t ns = hle_video_wait_gpu_frames(g.most, 50000000ull, &gave_up);
+    ++g.frames;
+    if (ns > 50000) {
+        ++g.held;
+        g.held_ns += ns;
+    }
+    g.timeouts += gave_up ? 1 : 0;
+    if (g.frames < 1800) return;
+    if (g.windows++ < 4 || g.windows % 8 == 0)
+        host_log("latency: the GPU gate held %llu of %llu frame starts (%.2f ms a frame) for the GPU to finish all but %d frame(s), "
+                 "%llu waits given up (BBHOST_GPU_GATE)",
+                 static_cast<unsigned long long>(g.held), static_cast<unsigned long long>(g.frames),
+                 static_cast<double>(g.held_ns) / 1e6 / static_cast<double>(g.frames), g.most, static_cast<unsigned long long>(g.timeouts));
+    g.frames = g.held = g.held_ns = g.timeouts = 0;
+}
+
 void latency_gate() {
     LatencyGate& g = g_latency;
     if (!hle_video_flips_at_once() || loading_screen_up()) return;
@@ -2056,6 +2100,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         RealClock clock;
         g_fast_target = converted && (g_bench_uncapped || loading_fast_now());
         const float target = pace_target();
+        if (!g_fast_target) gpu_gate();  // not uncapped for a benchmark (there it cost ~1 fps and evened frames less)
         latency_gate();  // before the limiter, which counts from the last frame's start
         const std::uint64_t wait_t0 = host_clock_monotonic_ns();
         sprj_flipper_update(f, clock, target);
@@ -2070,6 +2115,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         host_gpu_recorder_paced(waited_ns, cap_fps, loading_screen_up());  // the recorder's rest at a cap (host/recorder_rest.h)
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
+        hle_video_note_frame_start();  // its flip's input age on screen (PresentFlip::start_ns)
         if (converted) each_frame(f);
         if (g_frames.fetch_add(1, std::memory_order_relaxed) == 0) {
             host_log("frame source: SprjFlipper::Update is ours (0x%llx, %s); the guest's no longer runs",
@@ -2078,6 +2124,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         return 1;  // done: the stub returns to the caller
     }
     host_fps_frame_start();  // the guest's update, and its wait, follow: once a frame all the same
+    hle_video_note_frame_start();
     if (g_source == Source::Compare) {
         // The snapshot is taken after the hook's own writes below (at 60 it
         // puts the guest in mode 2 and clears the one-shots), so both sides

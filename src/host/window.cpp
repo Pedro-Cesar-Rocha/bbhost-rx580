@@ -1043,6 +1043,11 @@ std::atomic<float> g_ft[kFrameTimes];
 std::atomic<std::uint32_t> g_ft_n{0};
 std::uint64_t g_fps_jump_ns = 0;                 // when the rate left [avg / 2, 2 avg] (the main loop's thread)
 std::uint32_t g_fps_jump_frames = 0;
+// The average frame time in seconds (the main loop's thread), the counter
+// its inverse: frames over time. An average of each frame's own rate
+// (1/dt) reads high whenever the intervals differ - 15 and 18.3 ms in turn,
+// 60 a second exactly, read 60.6 - and showed a 60 cap passed when it held.
+double g_fps_dt_avg = 0.0;
 
 }  // namespace
 
@@ -1056,6 +1061,7 @@ void host_fps_frame_start() {
     if (!last || now <= last) {  // the first frame since the counter came on: no period yet
         g_fps_avg.store(0.0f, std::memory_order_relaxed);
         g_fps_jump_ns = 0;
+        g_fps_dt_avg = 0.0;
         return;
     }
     const double dt = static_cast<double>(now - last) * 1e-9;
@@ -1066,10 +1072,12 @@ void host_fps_frame_start() {
         g_ft_n.store(n + 1, std::memory_order_release);
     }
     double avg = g_fps_avg.load(std::memory_order_relaxed);
-    if (avg <= 0.0) {
+    if (avg <= 0.0 || g_fps_dt_avg <= 0.0) {
         avg = inst;
+        g_fps_dt_avg = dt;
     } else {
-        avg += (1.0 - std::exp(-dt / kFpsTau)) * (inst - avg);
+        g_fps_dt_avg += (1.0 - std::exp(-dt / kFpsTau)) * (dt - g_fps_dt_avg);
+        avg = 1.0 / g_fps_dt_avg;
         if (inst > 2.0 * avg || inst < 0.5 * avg) {
             if (!g_fps_jump_ns) {
                 g_fps_jump_ns = last;
@@ -1078,6 +1086,7 @@ void host_fps_frame_start() {
             ++g_fps_jump_frames;
             if (now - g_fps_jump_ns >= kFpsJumpNs) {
                 avg = static_cast<double>(g_fps_jump_frames) / (static_cast<double>(now - g_fps_jump_ns) * 1e-9);
+                g_fps_dt_avg = 1.0 / avg;
                 g_fps_jump_ns = 0;
             }
         } else {
@@ -1372,6 +1381,7 @@ PresentPacer g_pacer;
 struct PresentStats {
     std::uint64_t cpu_ns = 0;  // bb-present's own CPU time in vk_present
     std::uint64_t latency_ns = 0, latency_max_ns = 0, latency_n = 0;  // flip queued -> its present returned
+    std::uint64_t input_ns = 0, input_max_ns = 0, input_n = 0;        // its frame's start (the pad read) -> its present returned
     std::uint64_t on_arrival = 0;                                     // frames shown before their vblank (video.cpp)
     std::uint64_t submits_forced = 0, submits_left = 0;               // the renderer's recording, submitted here or not
     std::uint64_t one_pass = 0, blits = 0, clears = 0, overlay_passes = 0;
@@ -1901,6 +1911,12 @@ bool vk_present() {
         ps.latency_ns += lat;
         ps.latency_max_ns = std::max(ps.latency_max_ns, lat);
         ++ps.latency_n;
+        if (flip.start_ns && now_ns > flip.start_ns && now_ns - flip.start_ns < 1000000000ull) {
+            const std::uint64_t age = now_ns - flip.start_ns;
+            ps.input_ns += age;
+            ps.input_max_ns = std::max(ps.input_max_ns, age);
+            ++ps.input_n;
+        }
     }
     // A present well past its interval (with the log on; the first 400): where
     // the time went. The flip's own gap says whether the game handed the frame
@@ -1953,12 +1969,14 @@ bool vk_present() {
         // rendering of its own for the overlay) and how long this thread slept
         // on the GPU's frame and on the display's image.
         const double n = 300.0;
-        host_log("present: per frame: bb-present CPU %.3f ms; flip to present %.1f ms (max %.1f), %llu of 300 shown on arrival; "
+        host_log("present: per frame: bb-present CPU %.3f ms; frame start (input) to present %.1f ms (max %.1f, %llu frames); flip to present %.1f ms (max %.1f), %llu of 300 shown on arrival; "
                  "the renderer's recording submitted here %llu, left to the command processor %llu; one pass %llu, blits %llu, clears %llu, "
                  "overlay renderings %llu; overlay drawn %llu, F9 menu %llu; slept %.2f ms on the frame's GPU work, %.2f ms on the "
                  "acquired image; %llu copied on the presenter's own queue; %s, %zu images; the command processor held for %llu copies "
                  "(%.2f ms a frame, %llu given up) (BBHOST_PRESENT_HOLD_CP%s)",
-                 static_cast<double>(ps.cpu_ns) / 1e6 / n, ps.latency_n ? static_cast<double>(ps.latency_ns) / 1e6 / static_cast<double>(ps.latency_n) : 0.0,
+                 static_cast<double>(ps.cpu_ns) / 1e6 / n,
+                 ps.input_n ? static_cast<double>(ps.input_ns) / 1e6 / static_cast<double>(ps.input_n) : 0.0,
+                 static_cast<double>(ps.input_max_ns) / 1e6, static_cast<unsigned long long>(ps.input_n), ps.latency_n ? static_cast<double>(ps.latency_ns) / 1e6 / static_cast<double>(ps.latency_n) : 0.0,
                  static_cast<double>(ps.latency_max_ns) / 1e6, static_cast<unsigned long long>(ps.on_arrival),
                  static_cast<unsigned long long>(ps.submits_forced), static_cast<unsigned long long>(ps.submits_left),
                  static_cast<unsigned long long>(ps.one_pass), static_cast<unsigned long long>(ps.blits), static_cast<unsigned long long>(ps.clears),

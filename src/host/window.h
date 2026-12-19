@@ -313,6 +313,10 @@ struct PresentFlip {
     // From the command processor, right after the frame's work: it waits in
     // host_present for the frame's copy to be queued (BBHOST_PRESENT_HOLD_CP).
     bool hold_cp = false;
+    // Steady clock when the game's main loop started the frame this flip ends
+    // - as its limiter let it go, before it read the pad (hle_video_note_frame_start);
+    // 0: not known. Its present minus this is the input's age on screen.
+    std::uint64_t start_ns = 0;
 };
 // Present one frame: copies the render target the game displays (`display_va`
 // from sceVideoOutRegisterBuffers) into the swapchain, or clears when there

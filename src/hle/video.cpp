@@ -1201,8 +1201,78 @@ std::string hle_video_pacing_window() {
     return out;
 }
 
+// The frame starts the flips came from, by the game's flip argument (its
+// frame number): the game's thread notes one at its flip call, the command
+// processor finds it when the flip is finished (PresentFlip::start_ns).
+std::atomic<std::uint64_t> g_frame_start_ns{0};
+struct FlipStart {
+    std::int64_t arg = 0;
+    std::uint64_t start_ns = 0;
+};
+std::mutex g_flip_start_mu;
+FlipStart g_flip_starts[16];
+unsigned g_flip_start_next = 0;
+std::uint64_t flip_start_of(std::int64_t arg) {
+    std::lock_guard<std::mutex> lock(g_flip_start_mu);
+    for (FlipStart& s : g_flip_starts) {
+        if (s.start_ns && s.arg == arg) {
+            const std::uint64_t t = s.start_ns;
+            s.start_ns = 0;
+            return t;
+        }
+    }
+    return 0;
+}
+
+void hle_video_note_frame_start() { g_frame_start_ns.store(steady_ns(), std::memory_order_relaxed); }
+
+namespace {
+std::atomic<std::uint64_t> g_gate_called{0};  // the game's flip calls (its frames' ends)
+struct GateNeed {
+    std::atomic<std::uint64_t> seq{0}, need{0};
+};
+GateNeed g_gate_needs[64];
+}  // namespace
+
+std::uint64_t hle_video_flip_called() { return g_gate_called.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+void hle_video_flip_need(std::uint64_t seq, std::uint64_t need) {
+    GateNeed& g = g_gate_needs[seq % 64];
+    g.need.store(need, std::memory_order_relaxed);
+    g.seq.store(seq, std::memory_order_release);
+}
+
+std::uint64_t hle_video_wait_gpu_frames(int most, std::uint64_t timeout_ns, bool* gave_up) {
+    const std::uint64_t called = g_gate_called.load(std::memory_order_relaxed);
+    if (called <= static_cast<std::uint64_t>(most)) return 0;
+    const std::uint64_t target = called - static_cast<std::uint64_t>(most);  // done on the GPU before the next frame starts
+    const std::uint64_t t0 = steady_ns(), until = t0 + timeout_ns;
+    GateNeed& g = g_gate_needs[target % 64];
+    // Recorded by the command processor first (its GPU work known), then run.
+    while (g.seq.load(std::memory_order_acquire) < target) {
+        if (steady_ns() >= until) {
+            if (gave_up) *gave_up = true;
+            return steady_ns() - t0;
+        }
+        host_sleep_us(100);
+    }
+    if (g.seq.load(std::memory_order_acquire) != target) return steady_ns() - t0;  // lapped: long done
+    const std::uint64_t need = g.need.load(std::memory_order_relaxed);
+    if (host_gpu_submissions_completed() < need) {
+        const std::uint64_t now = steady_ns();
+        if (now >= until || !host_gpu_wait_completed(need, until - now)) {
+            if (gave_up && host_gpu_submissions_completed() < need) *gave_up = true;
+        }
+    }
+    return steady_ns() - t0;
+}
+
 std::uint64_t hle_video_note_flip_call(std::int64_t arg) {
     in_flight_called();  // Gnm's submit and flip: completed by hle_video_finish_flip's path
+    if (const std::uint64_t start = g_frame_start_ns.exchange(0, std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(g_flip_start_mu);
+        g_flip_starts[g_flip_start_next++ % 16] = {arg, start};
+    }
     if (!g_flip_keeper && !g_flip_looks_timeline) return 0;
     std::lock_guard<std::mutex> lock(g_vo_mu);
     const std::uint64_t looked = g_flip_asked && std::this_thread::get_id() == g_flip_thread ? g_first_look_ns : 0;
@@ -1341,6 +1411,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
     PresentFlip flip;
     flip.submit_need = recorded ? work : ~0ull;
     flip.arrived_ns = steady_ns();
+    flip.start_ns = flip_start_of(arg);
     if (!g_flip_uncapped.load() && !g_flip_loading.load(std::memory_order_relaxed)) {
         std::uint64_t display_va = 0;
         unsigned dw = 0, dh = 0;

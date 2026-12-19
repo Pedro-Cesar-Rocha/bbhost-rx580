@@ -152,6 +152,19 @@ void hle_gnm_find_writes(std::uint64_t va, std::uint64_t bytes, std::uint64_t va
 // recorded and submitted (the frame may then be shown at once); false from a
 // game thread's flip request, which may be ahead of them.
 void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool recorded = false);
+// The game's main loop starts a frame (engine/frame_rate.cpp, after the
+// limiter, before the frame reads the pad): the flip that frame calls carries
+// the time to its present (PresentFlip::start_ns, the input's age on screen).
+void hle_video_note_frame_start();
+// The GPU gate (engine/frame_rate.cpp latency_gate): the game's flip calls
+// are numbered (hle_video_flip_called, the game's thread), each with the GPU
+// work its frame is in once the command processor recorded it
+// (hle_video_flip_need); hle_video_wait_gpu_frames sleeps until no more than
+// `most` of the called frames are still unfinished on the GPU, or the timeout:
+// the time it waited.
+std::uint64_t hle_video_flip_called();
+void hle_video_flip_need(std::uint64_t seq, std::uint64_t need);
+std::uint64_t hle_video_wait_gpu_frames(int most, std::uint64_t timeout_ns, bool* gave_up);
 // The game called sceGnmSubmitAndFlipCommandBuffers with flip argument `arg`, on
 // this thread (the flip keeper's view of its flips, hle/flip_pacing.h).
 // Returns when it first looked at the flip status since its flip before
